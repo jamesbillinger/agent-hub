@@ -1,6 +1,23 @@
 import { create } from 'zustand';
 import type { Message, PendingImage } from '../types';
 
+/** A message sent mid-turn that the CLI hasn't taken in yet */
+export interface QueuedMessage {
+  uuid: string;
+  text: string;
+}
+
+/** Subset of the CLI's get_context_usage reply that the UI reads */
+export interface ContextUsage {
+  totalTokens: number;
+  maxTokens: number;
+  percentage?: number;
+  autoCompactThreshold?: number;
+  model?: string;
+  categories?: Array<{ name: string; tokens: number; isDeferred?: boolean }>;
+  fetchedAt: number;
+}
+
 interface ScrollPosition {
   isAtBottom: boolean;
 }
@@ -28,6 +45,22 @@ interface SessionState {
   addPendingImage: (sessionId: string, image: PendingImage) => void;
   removePendingImage: (sessionId: string, index: number) => void;
   clearPendingImages: (sessionId: string) => void;
+
+  // Replace a message in place (matched by localId), e.g. a /btw answer
+  updateMessage: (sessionId: string, localId: string, patch: Partial<Message>) => void;
+  // Drop a never-delivered user message (matched by uuid)
+  removeMessage: (sessionId: string, uuid: string) => void;
+
+  queued: Map<string, QueuedMessage[]>;
+  addQueued: (sessionId: string, item: QueuedMessage) => void;
+  removeQueued: (sessionId: string, uuid: string) => QueuedMessage | undefined;
+  clearQueued: (sessionId: string) => QueuedMessage[];
+
+  suggestion: Map<string, string>;
+  setSuggestion: (sessionId: string, text: string | null) => void;
+
+  contextUsage: Map<string, ContextUsage>;
+  setContextUsage: (sessionId: string, usage: ContextUsage) => void;
 
   setScrollPosition: (sessionId: string, isAtBottom: boolean) => void;
   getScrollPosition: (sessionId: string) => ScrollPosition;
@@ -69,6 +102,75 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   seenMessageKeys: new Map(),
   activityExpanded: new Map(),
   groupOpen: new Map(),
+  queued: new Map(),
+  suggestion: new Map(),
+  contextUsage: new Map(),
+
+  updateMessage: (sessionId, localId, patch) => {
+    const list = get().messages.get(sessionId);
+    if (!list) return;
+    const messagesMap = new Map(get().messages);
+    messagesMap.set(sessionId, list.map((m) => (m.localId === localId ? { ...m, ...patch } : m)));
+    set({ messages: messagesMap });
+  },
+
+  removeMessage: (sessionId, uuid) => {
+    const list = get().messages.get(sessionId);
+    if (!list) return;
+    const gone = list.filter((m) => m.uuid === uuid);
+    if (gone.length === 0) return;
+    const messagesMap = new Map(get().messages);
+    messagesMap.set(sessionId, list.filter((m) => m.uuid !== uuid));
+    // Forget its dedupe key too, so the same text can be sent again
+    const seenMap = new Map(get().seenMessageKeys);
+    const seen = new Set(seenMap.get(sessionId) ?? []);
+    for (const m of gone) {
+      const key = getMessageKey(m);
+      if (key) seen.delete(key);
+    }
+    seenMap.set(sessionId, seen);
+    set({ messages: messagesMap, seenMessageKeys: seenMap });
+  },
+
+  addQueued: (sessionId, item) => {
+    const queued = new Map(get().queued);
+    queued.set(sessionId, [...(queued.get(sessionId) ?? []), item]);
+    set({ queued });
+  },
+
+  removeQueued: (sessionId, uuid) => {
+    const list = get().queued.get(sessionId) ?? [];
+    const item = list.find((q) => q.uuid === uuid);
+    if (!item) return undefined;
+    const queued = new Map(get().queued);
+    queued.set(sessionId, list.filter((q) => q.uuid !== uuid));
+    set({ queued });
+    return item;
+  },
+
+  clearQueued: (sessionId) => {
+    const list = get().queued.get(sessionId) ?? [];
+    if (list.length === 0) return [];
+    const queued = new Map(get().queued);
+    queued.delete(sessionId);
+    set({ queued });
+    return list;
+  },
+
+  setSuggestion: (sessionId, text) => {
+    const cur = get().suggestion.get(sessionId);
+    if ((cur ?? null) === (text ?? null)) return;
+    const suggestion = new Map(get().suggestion);
+    if (text) suggestion.set(sessionId, text);
+    else suggestion.delete(sessionId);
+    set({ suggestion });
+  },
+
+  setContextUsage: (sessionId, usage) => {
+    const contextUsage = new Map(get().contextUsage);
+    contextUsage.set(sessionId, usage);
+    set({ contextUsage });
+  },
 
   setActivityExpanded: (sessionId, expanded) => {
     const next = new Map(get().activityExpanded);

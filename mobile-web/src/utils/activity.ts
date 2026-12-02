@@ -38,7 +38,7 @@ export function messageAltitude(message: Message): Altitude {
   }
   if (message.type === 'result') return message.is_error && message.result ? 'readable' : 'hidden';
   if (message.type === 'system') {
-    if (message.subtype === 'init') return 'readable';
+    if (message.subtype === 'init' || message.subtype === 'side_question') return 'readable';
     if (message.subtype === 'resumed' || message.subtype === 'stopped' || message.subtype === 'compact_boundary') return 'readable';
     if (message.subtype === 'status') return 'hidden';
     return message.result ? 'readable' : 'hidden';

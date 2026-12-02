@@ -96,6 +96,51 @@ fn owns_session_slot(session_id: &str, child_id: u32) -> bool {
         .map_or(true, |p| p.child_id == child_id)
 }
 
+/// Per-session count of completed turns (`result` lines seen on stdout), and
+/// whether a turn is in flight. The interrupt fallback compares the count
+/// before and after asking the CLI to stop, to tell a stopped turn from a
+/// wedged process.
+#[cfg(not(target_os = "ios"))]
+#[derive(Default, Clone, Copy)]
+struct TurnState {
+    results: u64,
+    busy: bool,
+}
+
+#[cfg(not(target_os = "ios"))]
+static TURN_STATE: Lazy<Mutex<HashMap<String, TurnState>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Messages sent from mobile web while a turn was running, by session then
+/// message uuid. The CLI queues them; they are persisted only once it reports
+/// taking one in, so a cancelled message never lands in the history.
+#[cfg(not(target_os = "ios"))]
+static PENDING_DELIVERY: Lazy<Mutex<HashMap<String, HashMap<String, serde_json::Value>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Act on the CLI's report about a message we queued: persist it once taken
+/// in, forget it once cancelled.
+#[cfg(not(target_os = "ios"))]
+fn settle_pending_delivery(session_id: &str, uuid: &str, state: &str) {
+    let msg = {
+        let mut pending = PENDING_DELIVERY.lock();
+        let Some(per_session) = pending.get_mut(session_id) else { return };
+        if !matches!(state, "started" | "completed" | "cancelled") {
+            return;
+        }
+        per_session.remove(uuid)
+    };
+    if let (Some(msg), true) = (msg, state != "cancelled") {
+        append_session_message(session_id, msg);
+        save_session_messages_to_db(session_id);
+    }
+}
+
+/// How long the CLI gets to end a turn after a `control_request` interrupt
+/// before we fall back to SIGINT.
+#[cfg(not(target_os = "ios"))]
+const INTERRUPT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 // Broadcast channels for JSON process output - used by WebSocket clients
 #[cfg(not(target_os = "ios"))]
 static JSON_BROADCASTERS: Lazy<Mutex<HashMap<String, broadcast::Sender<String>>>> =
@@ -555,6 +600,10 @@ struct AppSettings {
     /// turn ends (a short `claude -p` call on the user's own login).
     #[serde(default = "default_true")]
     ai_titles_enabled: bool,
+    /// Launch chat sessions with --prompt-suggestions: after each turn the CLI
+    /// predicts the next prompt, offered as a Tab-to-accept placeholder.
+    #[serde(default = "default_true")]
+    prompt_suggestions_enabled: bool,
     /// Compact an idle chat session just before its 1h prompt cache lapses,
     /// when its context is at least `idle_compact_min_tokens`. Read only by
     /// the frontend; kept here so it round-trips through save_app_settings.
@@ -651,6 +700,7 @@ impl Default for AppSettings {
             webhook_secret: None,
             show_active_sessions_group: true,
             ai_titles_enabled: true,
+            prompt_suggestions_enabled: true,
             idle_compact_enabled: true,
             idle_compact_min_tokens: default_idle_compact_min_tokens(),
             grid_view: false,
@@ -834,6 +884,19 @@ struct ClaudeJsonMessage {
     total_input_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     total_output_tokens: Option<u64>,
+    // system/api_retry fields: the CLI is retrying a failed API call (429,
+    // 529 overloaded, dropped connection). Without these a stalled turn just
+    // looks like a long "thinking".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_retries: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_delay_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<serde_json::Value>,
     // Init message fields
     #[serde(skip_serializing_if = "Option::is_none")]
     cwd: Option<String>,
@@ -864,6 +927,42 @@ struct ClaudeJsonMessage {
 }
 
 /// Parse a raw JSON line from Claude, handling escape codes
+/// Lines the CLI writes about stdin traffic rather than the conversation,
+/// as (frontend event, payload):
+/// - `control_response`: the answer to a control request we sent
+/// - `prompt_suggestion`: the CLI's guess at the next prompt (--prompt-suggestions)
+/// - `command_lifecycle`: a user message we sent is queued / started /
+///   completed, keyed by the uuid we sent it with. "started" mid-turn means
+///   it was folded in at a tool-call boundary.
+/// - the `isReplay` echo of a user message (--replay-user-messages): it
+///   duplicates what the frontend already showed and saved where it was typed.
+///   Its plain-string content doesn't fit ClaudeJsonMessage, so it would
+///   otherwise land in the raw-output fallback and render a second bubble.
+fn stream_protocol_event(line: &str) -> Option<(&'static str, serde_json::Value)> {
+    let json_str = &line[line.find('{')?..];
+    // Cheap prefilter: most lines are none of these
+    if !(json_str.contains("\"control_response\"")
+        || json_str.contains("\"command_lifecycle\"")
+        || json_str.contains("\"prompt_suggestion\"")
+        || json_str.contains("\"isReplay\":true"))
+    {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    match v.get("type")?.as_str()? {
+        "control_response" => Some(("json-control-response", serde_json::json!({ "response": v.get("response") }))),
+        "command_lifecycle" => Some(("json-command-lifecycle", serde_json::json!({
+            "command_uuid": v.get("command_uuid"),
+            "state": v.get("state"),
+        }))),
+        "prompt_suggestion" => Some(("json-prompt-suggestion", serde_json::json!({ "suggestion": v.get("suggestion") }))),
+        "user" if v.get("isReplay").and_then(|r| r.as_bool()) == Some(true) => {
+            Some(("json-user-replayed", serde_json::json!({ "uuid": v.get("uuid") })))
+        }
+        _ => None,
+    }
+}
+
 fn parse_claude_json(line: &str) -> Option<ClaudeJsonMessage> {
     // Strip iTerm2 shell integration escape codes that may prefix the JSON
     // These look like: ]1337;RemoteHost=...]1337;CurrentDir=...{"type":...}
@@ -2596,6 +2695,25 @@ fn spawn_json_process(
         }
     }
 
+    // Have the CLI echo each stdin user message when it actually takes it in.
+    // A message sent mid-turn waits in the CLI's queue until the next tool-call
+    // boundary; the echo (matched on the uuid we send) is how the UI can tell
+    // "queued" from "delivered".
+    if cmd_str.starts_with("claude ")
+        && cmd_str.contains("--input-format stream-json")
+        && !cmd_str.contains("--replay-user-messages")
+    {
+        cmd_str = cmd_str.replacen("claude ", "claude --replay-user-messages ", 1);
+    }
+    // Next-prompt prediction after each turn (a `prompt_suggestion` line)
+    if cmd_str.starts_with("claude ")
+        && cmd_str.contains("--input-format stream-json")
+        && !cmd_str.contains("--prompt-suggestions")
+        && load_app_settings().map(|s| s.prompt_suggestions_enabled).unwrap_or(true)
+    {
+        cmd_str = cmd_str.replacen("claude ", "claude --prompt-suggestions ", 1);
+    }
+
     let work_dir = working_dir
         .map(|d| shellexpand::tilde(&d).to_string())
         .unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/".to_string()));
@@ -2699,6 +2817,9 @@ fn spawn_json_process(
                 broadcasters.insert(session_id_clone.clone(), broadcast_tx.clone());
             }
 
+            // A fresh process has no turn in flight, whatever the last one left
+            TURN_STATE.lock().entry(session_id_clone.clone()).or_default().busy = false;
+
             // Signal that process is ready - WebSocket connections can now find it
             let _ = ready_tx.send(Ok(()));
 
@@ -2735,6 +2856,27 @@ fn spawn_json_process(
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
+                    // Protocol lines about our own stdin traffic, not
+                    // conversation: handled here, never shown as messages
+                    if let Some((name, mut payload)) = stream_protocol_event(&line) {
+                        if name == "json-command-lifecycle" {
+                            if let (Some(uuid), Some(state)) = (
+                                payload["command_uuid"].as_str(),
+                                payload["state"].as_str(),
+                            ) {
+                                settle_pending_delivery(&session_id_stdout, uuid, state);
+                            }
+                        }
+                        // Mobile web gets the same events, e.g. "command_lifecycle"
+                        let mut mobile = payload.clone();
+                        mobile["type"] = serde_json::json!(name.trim_start_matches("json-").replace('-', "_"));
+                        mobile["sessionId"] = serde_json::json!(session_id_stdout);
+                        broadcast_to_session_subscribers(&session_id_stdout, &mobile.to_string());
+
+                        payload["session_id"] = serde_json::json!(session_id_stdout);
+                        let _ = app_stdout.emit(name, payload);
+                        continue;
+                    }
                     // Parse JSON and emit structured message (new event)
                     // This offloads JSON parsing from the frontend
                     if let Some(mut parsed) = parse_claude_json(&line) {
@@ -2743,9 +2885,16 @@ fn spawn_json_process(
                         let is_result = parsed.msg_type == "result";
                         match parsed.msg_type.as_str() {
                             "assistant" => {
+                                TURN_STATE.lock().entry(session_id_stdout.clone()).or_default().busy = true;
                                 broadcast_processing_status(&session_id_stdout, true);
                             }
                             "result" => {
+                                {
+                                    let mut turns = TURN_STATE.lock();
+                                    let t = turns.entry(session_id_stdout.clone()).or_default();
+                                    t.results += 1;
+                                    t.busy = false;
+                                }
                                 broadcast_processing_status(&session_id_stdout, false);
                             }
                             _ => {}
@@ -2880,6 +3029,8 @@ fn spawn_json_process(
                 let mut loaded = SESSION_MESSAGES_LOADED.lock();
                 loaded.remove(&session_id_clone);
             }
+            // The CLI's queue died with it: never delivered, never persisted
+            PENDING_DELIVERY.lock().remove(&session_id_clone);
             // Clear the PID from database
             save_session_pid(&session_id_clone, None);
             // Notify WebSocket clients that session stopped
@@ -2905,6 +3056,11 @@ fn write_to_process(session_id: String, data: String) -> Result<(), String> {
     if let Some(process) = processes.get(&session_id) {
         process.stdin.try_send(data.clone())
             .map_err(|e| format!("Failed to send to stdin: {}", e))?;
+        // A user message starts (or queues into) a turn; mark it busy now so
+        // an interrupt before the first assistant line still gets its fallback
+        if data.contains("\"type\":\"user\"") {
+            TURN_STATE.lock().entry(session_id.clone()).or_default().busy = true;
+        }
 
         // Broadcast user message to WebSocket clients (mobile app)
         // so they can see messages typed on desktop
@@ -2922,20 +3078,86 @@ fn write_to_process(session_id: String, data: String) -> Result<(), String> {
     }
 }
 
-/// Interrupt a JSON process by sending SIGINT
+/// Interrupt the current turn of a JSON process.
+///
+/// Sends the stream-json `interrupt` control request on stdin, which ends the
+/// turn but keeps the process - and the conversation - alive, like Esc in the
+/// terminal UI. SIGINT used to be sent instead, but `claude --print` exits on
+/// it, so the next message had to `--resume`, and when that failed the session
+/// started over with no memory.
+///
+/// SIGINT stays as a fallback for a process too wedged to answer: if no turn
+/// finishes within INTERRUPT_GRACE, the process is signalled.
 #[cfg(not(target_os = "ios"))]
 #[tauri::command]
 fn interrupt_json_process(session_id: String) -> Result<(), String> {
-    let processes = JSON_PROCESSES.lock();
-    if let Some(process) = processes.get(&session_id) {
-        if process.child_id > 0 {
-            // Send SIGINT to the process
-            unsafe {
-                libc::kill(process.child_id as i32, libc::SIGINT);
-            }
+    let (stdin, child_id) = {
+        let processes = JSON_PROCESSES.lock();
+        match processes.get(&session_id) {
+            Some(p) => (p.stdin.clone(), p.child_id),
+            None => return Err("Process not found".to_string()),
         }
+    };
+    let results_before = TURN_STATE.lock().get(&session_id).map_or(0, |t| t.results);
+
+    let request = serde_json::json!({
+        "type": "control_request",
+        "request_id": format!("interrupt-{}", uuid::Uuid::new_v4()),
+        "request": { "subtype": "interrupt" }
+    }).to_string() + "\n";
+    let sent = stdin.try_send(request).is_ok();
+
+    let sigint = move || {
+        if child_id > 0 {
+            unsafe { libc::kill(child_id as i32, libc::SIGINT); }
+        }
+    };
+    if !sent {
+        sigint();
+        return Ok(());
     }
+
+    std::thread::spawn(move || {
+        std::thread::sleep(INTERRUPT_GRACE);
+        if !owns_session_slot(&session_id, child_id) {
+            return;
+        }
+        if !JSON_PROCESSES.lock().contains_key(&session_id) {
+            return;
+        }
+        let stuck = TURN_STATE
+            .lock()
+            .get(&session_id)
+            .map_or(false, |t| t.busy && t.results == results_before);
+        if stuck {
+            eprintln!("[interrupt] {} ignored the interrupt request; sending SIGINT", session_id);
+            sigint();
+        }
+    });
     Ok(())
+}
+
+/// Send a stream-json control request (side_question, get_context_usage,
+/// set_model, cancel_async_message, ...) to a running session. Returns the
+/// request id; the CLI's answer arrives as a `json-control-response` event
+/// carrying it. `request` is the inner object, e.g. `{"subtype":"set_model",
+/// "model":"sonnet"}`.
+#[cfg(not(target_os = "ios"))]
+#[tauri::command]
+fn send_control_request(session_id: String, request: serde_json::Value) -> Result<String, String> {
+    let subtype = request.get("subtype").and_then(|v| v.as_str()).ok_or("request.subtype is required")?;
+    let stdin = {
+        let processes = JSON_PROCESSES.lock();
+        processes.get(&session_id).map(|p| p.stdin.clone()).ok_or("Process not found")?
+    };
+    let request_id = format!("{}-{}", subtype, uuid::Uuid::new_v4());
+    let line = serde_json::json!({
+        "type": "control_request",
+        "request_id": &request_id,
+        "request": request,
+    }).to_string() + "\n";
+    stdin.try_send(line).map_err(|e| format!("Failed to send to stdin: {}", e))?;
+    Ok(request_id)
 }
 
 /// Kill a JSON process
@@ -4997,17 +5219,10 @@ async fn api_interrupt_session(
     };
 
     if is_json {
-        // Send SIGINT to JSON process
-        let processes = JSON_PROCESSES.lock();
-        if let Some(process) = processes.get(&session_id) {
-            if process.child_id > 0 {
-                unsafe {
-                    libc::kill(process.child_id as i32, libc::SIGINT);
-                }
-                return Json(serde_json::json!({ "status": "interrupted" })).into_response();
-            }
-        }
-        return (StatusCode::NOT_FOUND, "Process not found").into_response();
+        return match interrupt_json_process(session_id) {
+            Ok(()) => Json(serde_json::json!({ "status": "interrupted" })).into_response(),
+            Err(e) => (StatusCode::NOT_FOUND, e).into_response(),
+        };
     }
 
     // Check if it's a PTY session
@@ -5769,12 +5984,14 @@ async fn handle_ws_mobile(socket: WebSocket) {
                             let json_broadcasters = JSON_BROADCASTERS.lock();
                             json_broadcasters.contains_key(session_id)
                         };
+                        let is_processing = is_running
+                            && TURN_STATE.lock().get(session_id).map_or(false, |t| t.busy);
                         let _ = tx.send(serde_json::json!({
                             "type": "session_status",
                             "sessionId": session_id,
                             "status": {
                                 "running": is_running,
-                                "isProcessing": false  // We'd need to track this properly
+                                "isProcessing": is_processing
                             }
                         }).to_string());
                     }
@@ -5818,10 +6035,21 @@ async fn handle_ws_mobile(socket: WebSocket) {
                         };
 
                         // Track user message in backend-side buffer and persist to DB
-                        // This ensures mobile messages survive even if desktop doesn't have the session open
+                        // This ensures mobile messages survive even if desktop doesn't have the session open.
+                        // Sent mid-turn it is only queued: persisted once the CLI takes it in.
                         if let Ok(msg_value) = serde_json::from_str::<serde_json::Value>(&content_str) {
-                            append_session_message(session_id, msg_value);
-                            save_session_messages_to_db(session_id);
+                            let busy = TURN_STATE.lock().get(session_id).map_or(false, |t| t.busy);
+                            match msg_value.get("uuid").and_then(|u| u.as_str()).map(str::to_string) {
+                                Some(uuid) if busy => {
+                                    PENDING_DELIVERY.lock()
+                                        .entry(session_id.to_string()).or_default()
+                                        .insert(uuid, msg_value);
+                                }
+                                _ => {
+                                    append_session_message(session_id, msg_value);
+                                    save_session_messages_to_db(session_id);
+                                }
+                            }
                         }
 
                         // Write to the session's process (ensure trailing newline)
@@ -5849,6 +6077,13 @@ async fn handle_ws_mobile(socket: WebSocket) {
                                     "session_id": session_id,
                                     "message": parsed,
                                 }));
+                            } else if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&content_str) {
+                                // Plain-string content, which ClaudeJsonMessage doesn't model:
+                                // still a message, and the desktop's queue tracking needs it here
+                                let _ = app.emit("json-process-message", serde_json::json!({
+                                    "session_id": session_id,
+                                    "message": raw,
+                                }));
                             } else {
                                 // Fallback: emit as raw output with trailing newline
                                 let _ = app.emit("json-process-output", serde_json::json!({
@@ -5857,6 +6092,33 @@ async fn handle_ws_mobile(socket: WebSocket) {
                                 }));
                             }
                         }
+                    }
+
+                    // A stream-json control request (side_question, get_context_usage,
+                    // cancel_async_message, ...). The CLI's control_response reaches
+                    // every subscriber; the request_id sent back here pairs them up.
+                    "control_request" => {
+                        if !authenticated {
+                            continue;
+                        }
+                        let session_id = json.get("sessionId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let client_ref = json.get("ref").cloned().unwrap_or(serde_json::Value::Null);
+                        let request = json.get("request").cloned().unwrap_or(serde_json::Value::Null);
+                        let reply = match send_control_request(session_id.clone(), request) {
+                            Ok(request_id) => serde_json::json!({
+                                "type": "control_request_sent",
+                                "sessionId": session_id,
+                                "ref": client_ref,
+                                "requestId": request_id,
+                            }),
+                            Err(error) => serde_json::json!({
+                                "type": "control_request_failed",
+                                "sessionId": session_id,
+                                "ref": client_ref,
+                                "error": error,
+                            }),
+                        };
+                        let _ = tx.send(reply.to_string());
                     }
 
                     "interrupt" => {
@@ -6306,6 +6568,7 @@ pub fn run() {
             update_scheduled_job,
             delete_scheduled_job,
             interrupt_json_process,
+            send_control_request,
             kill_json_process,
             load_sessions,
             save_session,
@@ -6535,5 +6798,36 @@ mod tests {
         let out = build_scheduled_prompt("go", "/tmp/j.md", "last id seen: 4182\n");
         assert!(out.contains("last id seen: 4182"));
         assert!(!out.contains("first run"));
+    }
+
+    #[test]
+    fn stream_protocol_lines_are_routed_not_rendered() {
+        // The replay echo: plain-string content that ClaudeJsonMessage can't
+        // parse, so before this it rendered as a second bubble
+        let replay = r#"{"type":"user","message":{"role":"user","content":"btw"},"uuid":"u1","isReplay":true}"#;
+        let (event, payload) = stream_protocol_event(replay).unwrap();
+        assert_eq!(event, "json-user-replayed");
+        assert_eq!(payload["uuid"], "u1");
+
+        let lifecycle = r#"{"type":"command_lifecycle","command_uuid":"u1","state":"started","uuid":"x"}"#;
+        let (event, payload) = stream_protocol_event(lifecycle).unwrap();
+        assert_eq!(event, "json-command-lifecycle");
+        assert_eq!(payload["command_uuid"], "u1");
+        assert_eq!(payload["state"], "started");
+
+        let sugg = r#"{"type":"prompt_suggestion","suggestion":"quick example?","uuid":"x"}"#;
+        let (event, payload) = stream_protocol_event(sugg).unwrap();
+        assert_eq!(event, "json-prompt-suggestion");
+        assert_eq!(payload["suggestion"], "quick example?");
+
+        let ctrl = r#"{"type":"control_response","response":{"subtype":"success","request_id":"btw-1"}}"#;
+        let (event, payload) = stream_protocol_event(ctrl).unwrap();
+        assert_eq!(event, "json-control-response");
+        assert_eq!(payload["response"]["request_id"], "btw-1");
+
+        // Conversation lines pass through, including a tool result that
+        // merely mentions the marker text
+        assert!(stream_protocol_event(r#"{"type":"assistant","message":{"content":[]}}"#).is_none());
+        assert!(stream_protocol_event(r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"\"isReplay\":true"}]}}"#).is_none());
     }
 }

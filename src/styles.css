@@ -1230,6 +1230,111 @@ body.resizing-sidebar {
   word-break: break-word;
 }
 
+/* Sent mid-turn, waiting in the CLI's queue for the next tool-call boundary */
+.chat-message.user.queued {
+  opacity: 0.6;
+  border: 1px dashed rgba(255, 255, 255, 0.6);
+}
+.chat-message.user.queued::after {
+  content: "queued · Claude reads it after the current step";
+  display: block;
+  margin-top: 6px;
+  font-size: 11px;
+  font-style: italic;
+  opacity: 0.85;
+}
+
+/* Messages waiting in the CLI's queue, above the input */
+.chat-queue {
+  margin: 0 12px 6px;
+  border: 1px dashed var(--border-color);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+  background: var(--bg-secondary);
+}
+.chat-queue-header {
+  opacity: 0.7;
+  margin-bottom: 4px;
+}
+.chat-queue-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+}
+.chat-queue-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-queue-item button {
+  background: transparent;
+  border: 1px solid var(--border-color);
+  color: var(--text-secondary);
+  border-radius: 4px;
+  padding: 1px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.chat-queue-item button:hover:not(:disabled) {
+  border-color: var(--accent-primary);
+}
+.chat-queue-item button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* Predicted next prompt, shown as the placeholder; Tab accepts */
+.chat-input.has-suggestion::placeholder {
+  font-style: italic;
+  opacity: 0.75;
+}
+
+/* Context modal: the CLI's per-category breakdown */
+.context-breakdown {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  margin: 8px 0;
+}
+.context-breakdown th,
+.context-breakdown td {
+  text-align: left;
+  padding: 2px 6px;
+}
+.context-breakdown td:nth-child(2),
+.context-breakdown td:nth-child(3),
+.context-breakdown th:nth-child(2),
+.context-breakdown th:nth-child(3) {
+  text-align: right;
+  white-space: nowrap;
+}
+.context-breakdown tr.deferred {
+  opacity: 0.5;
+}
+.context-breakdown-title {
+  font-size: 12px;
+  opacity: 0.7;
+  margin-top: 8px;
+}
+
+/* /btw side question and its answer - not part of the conversation */
+.chat-message.side-question {
+  align-self: stretch;
+  border-left: 3px solid var(--accent-primary);
+  background: rgba(127, 127, 127, 0.08);
+  padding: 8px 12px;
+  white-space: normal;
+}
+.side-question-q {
+  font-size: 12px;
+  opacity: 0.7;
+  margin-bottom: 4px;
+}
+
 /* User message images */
 .user-images {
   display: flex;

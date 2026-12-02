@@ -358,7 +358,7 @@ interface ModelUsageEntry {
 // JSON streaming message types from Claude
 interface ClaudeJsonMessage {
   type: "system" | "user" | "assistant" | "result";
-  subtype?: "init" | "success" | "error" | "resumed" | "stopped" | "status" | "compact_boundary" | "local_command";
+  subtype?: "init" | "success" | "error" | "resumed" | "stopped" | "interrupted" | "api_retry" | "status" | "compact_boundary" | "local_command";
   // Top-level text on system messages. Slash commands arrive here wrapped as
   // <command-name>/clear</command-name>, which is the only signal that the
   // conversation was cleared - there is no compact_boundary for it.
@@ -406,6 +406,12 @@ interface ClaudeJsonMessage {
   model?: string;
   claude_code_version?: string;
   permissionMode?: string;
+  // system/api_retry
+  attempt?: number;
+  max_retries?: number;
+  retry_delay_ms?: number;
+  error_status?: number | null;
+  error?: unknown;
   // Result message fields
   num_turns?: number;
   usage?: {
@@ -487,6 +493,43 @@ interface ChatSession {
   // (see trimTranscript). Oldest first; "Show earlier" puts them back.
   earlierEls: HTMLElement[];
   earlierBtn: HTMLButtonElement | null;
+  // Messages sent mid-turn that the CLI hasn't taken in yet, by uuid. They
+  // are persisted only once delivered, so a cancelled one leaves no trace.
+  queued?: Map<string, QueuedMessage>;
+  // Exact breakdown from the CLI's get_context_usage, refreshed after turns
+  contextUsage?: ContextUsage;
+  // The CLI's guess at the next prompt (--prompt-suggestions); Tab accepts
+  suggestion?: string;
+}
+
+interface QueuedMessage {
+  uuid: string;
+  text: string;
+  message: ClaudeJsonMessage;
+  /** Sent from mobile web: the backend persists it, not this window */
+  remote?: boolean;
+}
+
+/** Subset of the CLI's get_context_usage response that the UI reads */
+interface ContextUsage {
+  totalTokens: number;
+  maxTokens: number;
+  percentage?: number;
+  autoCompactThreshold?: number;
+  isAutoCompactEnabled?: boolean;
+  categories?: { id?: string; name: string; tokens: number; kind?: string; isDeferred?: boolean }[];
+  memoryFiles?: { path: string; type: string; tokens: number }[];
+  mcpTools?: { name: string; serverName: string; tokens: number; isLoaded?: boolean }[];
+  skills?: { totalSkills: number; tokens: number };
+  messageBreakdown?: {
+    toolCallTokens: number;
+    toolResultTokens: number;
+    attachmentTokens: number;
+    assistantMessageTokens: number;
+    userMessageTokens: number;
+    toolCallsByType?: { name: string; callTokens: number; resultTokens: number }[];
+  };
+  fetchedAt?: number;
 }
 
 /**
@@ -547,6 +590,7 @@ interface AppSettings {
   teams_reply_url?: string | null;
   show_active_sessions_group: boolean;
   ai_titles_enabled?: boolean;
+  prompt_suggestions_enabled?: boolean;
   idle_compact_enabled?: boolean;
   idle_compact_min_tokens?: number;
   grid_view?: boolean;
@@ -591,6 +635,7 @@ let appSettings: AppSettings = {
   renderer: "webgl",
   show_active_sessions_group: true,
   ai_titles_enabled: true,
+  prompt_suggestions_enabled: true,
   idle_compact_enabled: true,
   idle_compact_min_tokens: 150000,
   default_model: "claude-opus-5-5[1m]",
@@ -1057,6 +1102,7 @@ let settingsBounceDockCheckbox: HTMLInputElement;
 let settingsReadAloudCheckbox: HTMLInputElement;
 let settingsActiveSessionsGroupCheckbox: HTMLInputElement;
 let settingsAiTitlesCheckbox: HTMLInputElement;
+let settingsPromptSuggestionsCheckbox: HTMLInputElement;
 let settingsRendererSelect: HTMLSelectElement;
 let settingsRemotePinInput: HTMLInputElement;
 let settingsWebhookSecretInput: HTMLInputElement;
@@ -1103,6 +1149,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   settingsReadAloudCheckbox = document.getElementById("settings-read-aloud") as HTMLInputElement;
   settingsActiveSessionsGroupCheckbox = document.getElementById("settings-active-sessions-group") as HTMLInputElement;
   settingsAiTitlesCheckbox = document.getElementById("settings-ai-titles") as HTMLInputElement;
+  settingsPromptSuggestionsCheckbox = document.getElementById("settings-prompt-suggestions") as HTMLInputElement;
   settingsRendererSelect = document.getElementById("settings-renderer") as HTMLSelectElement;
   settingsRemotePinInput = document.getElementById("settings-remote-pin") as HTMLInputElement;
   settingsWebhookSecretInput = document.getElementById("settings-webhook-secret") as HTMLInputElement;
@@ -1577,6 +1624,19 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // Listen for Claude session ID detection (for PTY/terminal sessions)
   // The backend scans ~/.claude/projects/ after starting Claude to find the actual session ID
+  // The CLI took in a message we sent ("started"; "completed" if it skipped
+  // straight there). Mid-turn that happens at the next tool-call boundary.
+  await listen<{ session_id: string; command_uuid: string | null; state: string | null }>("json-command-lifecycle", (event) => {
+    const { session_id, command_uuid, state } = event.payload;
+    if (command_uuid && state) handleCommandLifecycle(session_id, command_uuid, state);
+  });
+  await listen<{ session_id: string; response: ControlResponse | null }>("json-control-response", (event) => {
+    handleControlResponse(event.payload.response);
+  });
+  await listen<{ session_id: string; suggestion: string | null }>("json-prompt-suggestion", (event) => {
+    if (event.payload.suggestion) showPromptSuggestion(event.payload.session_id, event.payload.suggestion);
+  });
+
   await listen<{ session_id: string; claude_session_id: string }>("claude-session-detected", async (event) => {
     const { session_id, claude_session_id } = event.payload;
     const session = sessions.get(session_id);
@@ -1597,7 +1657,19 @@ document.addEventListener("DOMContentLoaded", async () => {
     for (const [sessionId, messages] of messageBuffer) {
       const cs = chatSessions.get(sessionId);
       for (const message of messages) {
+        // Typed on mobile web mid-turn: queued in the CLI like one typed here
+        // (the CLI's own stdout lines all carry received_at; mobile's echo
+        // doesn't, until addChatMessage stamps it - so look first)
+        const remoteQueued = !!cs && message.type === "user" && !!message.uuid && message.received_at === undefined
+          && cs.isProcessing && typeof message.message?.content === "string";
         addChatMessage(sessionId, message, false);
+        if (cs && remoteQueued && message.uuid && typeof message.message?.content === "string") {
+          const text = message.message.content;
+          if (!cs.queued) cs.queued = new Map();
+          cs.queued.set(message.uuid, { uuid: message.uuid, text, message, remote: true });
+          markUserMessageQueued(cs, message.uuid);
+          renderQueue(sessionId);
+        }
         if (cs) {
           // Background-initiated turns (task notifications etc.) must re-light
           // the activity indicator even though the user didn't send anything
@@ -1606,6 +1678,9 @@ document.addEventListener("DOMContentLoaded", async () => {
           updateContextFromMessage(sessionId, cs, message);
           trackBackgroundTasks(cs, message);
           updateBackgroundIndicator(cs);
+        }
+        if (cs && message.type === "system" && message.subtype === "api_retry") {
+          showApiRetryStatus(cs, message);
         }
         // Handle result message completion
         handleResultMessage(sessionId, message);
@@ -1632,6 +1707,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     // End of turn: the transcript may now record background tasks finishing.
     // No-ops unless something is actually outstanding.
     void reconcileBackgroundTasks(sessionId, chatSession);
+
+    // Exact context figure from the CLI, replacing the per-message estimate
+    window.setTimeout(() => void refreshContextUsage(sessionId), 300);
 
     // Update status with detailed usage info
     const parts: string[] = ["Done"];
@@ -1777,6 +1855,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   await listen<{ session_id: string; exit_code?: number }>("json-process-exit", async (event) => {
+    // Whatever was still queued died with the process
+    returnQueuedToInput(event.payload.session_id);
     // Expected kill (model switch, reset, suspend, close): the initiator owns
     // state and any restart. Bail out so this stale exit event can't mark a
     // freshly restarted process as stopped or trigger the resume fallback.
@@ -5607,11 +5687,12 @@ async function initializeChatView(session: Session): Promise<ChatSession> {
       </div>
     </div>
     <div class="chat-attachments"></div>
+    <div class="chat-queue" style="display: none;"></div>
     <div class="chat-input-container">
       <button class="chat-attach-btn" title="Attach files">📎</button>
       <input type="file" class="chat-file-input" accept="image/*" multiple />
       <textarea class="chat-input" placeholder="Type a message..." rows="1"></textarea>
-      <button class="chat-send-btn">Send</button>
+      <button class="chat-send-btn" title="Send (↩). While Claude is working, ⌘↩ interrupts and sends.">Send</button>
     </div>
     <div class="chat-footer">
       <div class="chat-status">Ready</div>
@@ -5719,7 +5800,18 @@ async function initializeChatView(session: Session): Promise<ChatSession> {
 
   // Send on Enter (Shift+Enter for newline)
   inputEl.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    const csForKey = chatSessions.get(session.id);
+    if (e.key === "Tab" && !e.shiftKey && csForKey?.suggestion && !inputEl.value) {
+      e.preventDefault();
+      inputEl.value = csForKey.suggestion;
+      clearPromptSuggestion(csForKey);
+      inputEl.dispatchEvent(new Event("input"));
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      interruptAndSend(session.id);
+    } else if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       sendChatMessage(session.id);
     }
@@ -5865,9 +5957,16 @@ async function handleSlashCommand(sessionId: string, command: string): Promise<b
 • \`/exit\` - Suspend session (frees memory, resumes on next message)
 • \`/exitall\` - Suspend all other sessions
 • \`/reset\` - **Wipe Claude's memory** of this conversation and start fresh (chat log stays visible, but Claude won't remember it)
-• \`/model [name]\` - Switch Claude model (opus, sonnet, haiku, or full ID)
+• \`/model [name]\` - Switch Claude model (opus, sonnet, haiku, or full ID). A running session switches in place, no restart
 • \`/restart\` - Restart an inactive session process
 • \`/status\` - Show session status
+• \`/btw <question>\` - Ask a side question without interrupting Claude (answered from context, no tools, not added to the conversation)
+
+**While Claude is working:**
+• Enter - queue a message; Claude reads it after its current step. Queued messages are listed above the input with **Send now**, **Edit** and **✕**
+• ⌘↩ - interrupt the current turn and send
+• Esc - interrupt (Claude keeps the conversation)
+• Tab in an empty box - use the suggested next prompt
 
 **Claude Commands (passed through):**
 • \`/usage\` - Per-model session usage, cost, and plan limit bars
@@ -5881,6 +5980,10 @@ async function handleSlashCommand(sessionId: string, command: string): Promise<b
 • \`/resume\` - Use Session > Browse Claude Sessions menu instead
 • \`/memory\`, \`/config\` - Interactive only`,
       });
+      return true;
+
+    case "btw":
+      await askSideQuestion(sessionId, args);
       return true;
 
     case "clear":
@@ -6022,6 +6125,7 @@ async function handleSlashCommand(sessionId: string, command: string): Promise<b
       const argLower = args.toLowerCase();
       if (argLower === "default" || argLower === "reset") {
         session.command = session.command.replace(/\s*--model\s+'[^']*'/, "").replace(/\s*--model\s+\S+/, "");
+        if (await switchModelLive(sessionId, null)) return true;
 
         // Don't kill mid-turn — the CLI could lose the tail of the transcript
         if (chatSession.isProcessing) {
@@ -6079,7 +6183,9 @@ async function handleSlashCommand(sessionId: string, command: string): Promise<b
       newCommand = newCommand.replace("claude ", `claude --model '${modelId}' `);
 
       session.command = newCommand;
+      if (await switchModelLive(sessionId, modelId)) return true;
 
+      // Not running (or the in-place switch failed): restart on the new model.
       // Don't kill mid-turn — the CLI could lose the tail of the transcript
       if (chatSession.isProcessing) {
         addChatMessage(sessionId, { type: "system", result: "Waiting for the current turn to finish before switching models… (Esc interrupts it)" });
@@ -6236,13 +6342,413 @@ async function interruptSession(sessionId: string) {
   if (!session || !chatSession || !chatSession.isProcessing) return;
 
   try {
+    // Asks the CLI to end the turn over stdin; the process and its memory of
+    // the conversation stay alive. The backend falls back to SIGINT if the
+    // turn hasn't ended after a few seconds.
     await invoke("interrupt_json_process", { sessionId });
-    chatSession.statusEl.textContent = "Interrupted";
+    chatSession.statusEl.textContent = "Interrupting...";
     chatSession.statusEl.className = "chat-status";
+    addSessionEvent(sessionId, "interrupted");
     // Note: isProcessing will be set to false when we receive the result message
   } catch (err) {
     console.error("Failed to interrupt session:", err);
   }
+}
+
+/**
+ * Flag a user bubble as waiting in the CLI's queue. Cleared by the CLI's
+ * `command_lifecycle` "started"; a message the turn never reaches is taken in
+ * when the next turn starts, which clears it the same way.
+ */
+function markUserMessageQueued(chatSession: ChatSession, uuid: string) {
+  const el = chatSession.messagesEl.querySelector(`.chat-message.user[data-uuid="${CSS.escape(uuid)}"]`);
+  if (!el) return;
+  el.classList.add("queued");
+  el.setAttribute("title", "Queued: Claude reads this after its current step finishes. ⌘↩ interrupts and sends instead.");
+}
+
+function markUserMessageDelivered(sessionId: string, uuid: string) {
+  const chatSession = chatSessions.get(sessionId);
+  if (!chatSession) return;
+  const el = chatSession.messagesEl.querySelector(`.chat-message.user[data-uuid="${CSS.escape(uuid)}"]`);
+  if (!el || !el.classList.contains("queued")) return;
+  el.classList.remove("queued");
+  el.removeAttribute("title");
+}
+
+// ============================================
+// Control requests (stream-json stdin protocol)
+// ============================================
+
+const pendingControlRequests = new Map<string, { resolve: (r: any) => void; reject: (e: Error) => void; timer: number }>();
+// A reply that beat invoke()'s own resolution to this window
+const earlyControlResponses = new Map<string, ControlResponse>();
+
+interface ControlResponse {
+  subtype?: string;
+  request_id?: string;
+  error?: string;
+  response?: any;
+}
+
+/**
+ * Send a control request to a session's CLI and resolve with its response
+ * payload. Only works while the process runs; nothing here starts it.
+ */
+async function controlRequest<T = any>(sessionId: string, request: Record<string, unknown>, timeoutMs = 30000): Promise<T> {
+  const requestId = await invoke<string>("send_control_request", { sessionId, request });
+  return new Promise<T>((resolve, reject) => {
+    const early = earlyControlResponses.get(requestId);
+    if (early) {
+      earlyControlResponses.delete(requestId);
+      if (early.subtype === "error") reject(new Error(early.error || "request failed"));
+      else resolve(early.response as T);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      pendingControlRequests.delete(requestId);
+      reject(new Error(`${String(request.subtype)} timed out`));
+    }, timeoutMs);
+    pendingControlRequests.set(requestId, { resolve, reject, timer });
+  });
+}
+
+function handleControlResponse(response: ControlResponse | null) {
+  if (!response?.request_id) return;
+  const pending = pendingControlRequests.get(response.request_id);
+  if (!pending) {
+    // Replies go to every window; only keep ones this window may be awaiting
+    if (pendingControlRequests.size > 0 || earlyControlResponses.size < 20) {
+      earlyControlResponses.set(response.request_id, response);
+      window.setTimeout(() => earlyControlResponses.delete(response.request_id!), 5000);
+    }
+    return;
+  }
+  pendingControlRequests.delete(response.request_id);
+  window.clearTimeout(pending.timer);
+  if (response.subtype === "error") pending.reject(new Error(response.error || "request failed"));
+  else pending.resolve(response.response);
+}
+
+/**
+ * `/btw <question>`: ask about the work without joining the conversation or
+ * stopping the turn. Claude answers from the session's context with no tools.
+ */
+async function askSideQuestion(sessionId: string, question: string) {
+  const session = sessions.get(sessionId);
+  const chatSession = chatSessions.get(sessionId);
+  if (!session || !chatSession) return;
+  if (!question) {
+    addChatMessage(sessionId, { type: "system", result: "Usage: `/btw <question>` - ask without interrupting Claude." }, false);
+    return;
+  }
+  if (!session.isRunning) {
+    addChatMessage(sessionId, { type: "system", result: "`/btw` needs a running session. Nothing is in progress, so just send it as a normal message." }, false);
+    return;
+  }
+  const el = document.createElement("div");
+  el.className = "chat-message system side-question";
+  el.innerHTML = `<div class="side-question-q">btw: ${escapeHtml(question)}</div><div class="side-question-a">…</div>`;
+  chatSession.messagesEl.appendChild(el);
+  el.scrollIntoView({ block: "end" });
+  const answerEl = el.querySelector(".side-question-a") as HTMLElement;
+  try {
+    const r = await controlRequest<{ response?: string | null }>(sessionId, { subtype: "side_question", question }, 180000);
+    answerEl.innerHTML = renderAgentMarkdown(r?.response ?? "(no answer)", session.workingDir || "");
+  } catch (err) {
+    answerEl.textContent = `Failed: ${err instanceof Error ? err.message : err}`;
+  }
+}
+
+// ============================================
+// Queued messages
+// ============================================
+
+/** The CLI reported a sent message's progress through its queue */
+function handleCommandLifecycle(sessionId: string, uuid: string, state: string) {
+  const chatSession = chatSessions.get(sessionId);
+  if (!chatSession) return;
+  const queued = chatSession.queued?.get(uuid);
+  if (state === "started" || state === "completed") {
+    markUserMessageDelivered(sessionId, uuid);
+    if (queued) {
+      chatSession.queued!.delete(uuid);
+      if (!queued.remote) persistLocalChatMessage(sessionId, queued.message);
+      renderQueue(sessionId);
+    }
+  } else if (state === "cancelled" && queued) {
+    dropQueuedMessage(chatSession, uuid);
+    renderQueue(sessionId);
+  }
+}
+
+/** Take a never-delivered message back out of the transcript */
+function dropQueuedMessage(chatSession: ChatSession, uuid: string) {
+  const queued = chatSession.queued?.get(uuid);
+  chatSession.queued?.delete(uuid);
+  chatSession.messagesEl.querySelector(`.chat-message.user[data-uuid="${CSS.escape(uuid)}"]`)?.remove();
+  if (queued) {
+    const i = chatSession.messages.indexOf(queued.message);
+    if (i >= 0) chatSession.messages.splice(i, 1);
+  }
+}
+
+/**
+ * The process went away with messages still queued: the CLI's queue died
+ * with it. Put their text back in the input rather than lose it.
+ */
+function returnQueuedToInput(sessionId: string) {
+  const chatSession = chatSessions.get(sessionId);
+  if (!chatSession?.queued?.size) return;
+  const texts = [...chatSession.queued.values()].map((q) => q.text);
+  for (const uuid of [...chatSession.queued.keys()]) dropQueuedMessage(chatSession, uuid);
+  const draft = chatSession.inputEl.value.trim();
+  chatSession.inputEl.value = [...texts, ...(draft ? [draft] : [])].join("\n\n");
+  chatSession.inputEl.dispatchEvent(new Event("input"));
+  addChatMessage(sessionId, {
+    type: "system",
+    result: `${texts.length} queued message${texts.length === 1 ? " was" : "s were"} never delivered - the text is back in the message box.`,
+  }, false);
+  renderQueue(sessionId);
+}
+
+/** Cancel a queued message. Resolves false if the CLI had already taken it in. */
+async function cancelQueuedMessage(sessionId: string, uuid: string): Promise<boolean> {
+  const chatSession = chatSessions.get(sessionId);
+  if (!chatSession?.queued?.has(uuid)) return false;
+  try {
+    const r = await controlRequest<{ cancelled?: boolean }>(sessionId, { subtype: "cancel_async_message", message_uuid: uuid }, 10000);
+    if (!r?.cancelled) return false;
+    // The lifecycle event normally gets here first; this covers its absence
+    if (chatSession.queued.has(uuid)) {
+      dropQueuedMessage(chatSession, uuid);
+      renderQueue(sessionId);
+    }
+    return true;
+  } catch (err) {
+    console.error("cancel_async_message failed:", err);
+    return false;
+  }
+}
+
+async function queueAction(sessionId: string, uuid: string, action: string) {
+  const chatSession = chatSessions.get(sessionId);
+  const queued = chatSession?.queued?.get(uuid);
+  if (!chatSession || !queued) return;
+  const text = queued.text;
+  if (!(await cancelQueuedMessage(sessionId, uuid))) {
+    if (action !== "cancel" || chatSession.queued?.has(uuid)) {
+      chatSession.statusEl.textContent = "Already delivered - Claude has it";
+    }
+    return;
+  }
+  if (action === "edit") {
+    const draft = chatSession.inputEl.value.trim();
+    chatSession.inputEl.value = draft ? `${text}\n\n${draft}` : text;
+    chatSession.inputEl.dispatchEvent(new Event("input"));
+    chatSession.inputEl.focus();
+  } else if (action === "now") {
+    const draft = chatSession.inputEl.value;
+    chatSession.inputEl.value = text;
+    await interruptAndSend(sessionId);
+    if (draft.trim() && !chatSession.inputEl.value) chatSession.inputEl.value = draft;
+  }
+}
+
+/** The strip above the input listing what's still waiting for Claude */
+function renderQueue(sessionId: string) {
+  const chatSession = chatSessions.get(sessionId);
+  if (!chatSession) return;
+  const el = chatSession.containerEl.querySelector(".chat-queue") as HTMLElement | null;
+  if (!el) return;
+  const items = [...(chatSession.queued?.values() ?? [])];
+  if (items.length === 0) {
+    el.style.display = "none";
+    el.innerHTML = "";
+    return;
+  }
+  el.style.display = "block";
+  el.innerHTML = `<div class="chat-queue-header">Queued · Claude reads ${items.length === 1 ? "this" : "these"} after its current step</div>` +
+    items.map((q) => `
+      <div class="chat-queue-item" data-uuid="${escapeHtml(q.uuid)}">
+        <span class="chat-queue-text" title="${escapeHtml(q.text)}">${escapeHtml(q.text.split("\n")[0])}</span>
+        <button data-act="now" title="Interrupt Claude and send this now">Send now</button>
+        <button data-act="edit" title="Take it back into the message box">Edit</button>
+        <button data-act="cancel" title="Don't send">✕</button>
+      </div>`).join("");
+  el.querySelectorAll<HTMLButtonElement>("button[data-act]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const uuid = (btn.closest(".chat-queue-item") as HTMLElement).dataset.uuid!;
+      el.querySelectorAll<HTMLButtonElement>(`.chat-queue-item[data-uuid="${CSS.escape(uuid)}"] button`).forEach((b) => (b.disabled = true));
+      void queueAction(sessionId, uuid, btn.dataset.act!);
+    });
+  });
+}
+
+// ============================================
+// Prompt suggestions
+// ============================================
+
+const DEFAULT_INPUT_PLACEHOLDER = "Type a message...";
+
+function showPromptSuggestion(sessionId: string, suggestion: string) {
+  const chatSession = chatSessions.get(sessionId);
+  if (!chatSession || !suggestion.trim()) return;
+  // Stale by the time it arrived: a new turn is already under way
+  if (chatSession.isProcessing) return;
+  chatSession.suggestion = suggestion.trim();
+  chatSession.inputEl.placeholder = `${chatSession.suggestion}   (Tab to use)`;
+  chatSession.inputEl.classList.add("has-suggestion");
+}
+
+function clearPromptSuggestion(chatSession: ChatSession) {
+  if (!chatSession.suggestion) return;
+  chatSession.suggestion = undefined;
+  chatSession.inputEl.placeholder = DEFAULT_INPUT_PLACEHOLDER;
+  chatSession.inputEl.classList.remove("has-suggestion");
+}
+
+// ============================================
+// Exact context usage
+// ============================================
+
+const contextUsageInFlight = new Set<string>();
+
+/**
+ * Ask the running CLI for its own context accounting - the same numbers as
+ * `/context`, without spending a turn. Updates the footer indicator.
+ */
+async function refreshContextUsage(sessionId: string): Promise<ContextUsage | null> {
+  const session = sessions.get(sessionId);
+  const chatSession = chatSessions.get(sessionId);
+  if (!session?.isRunning || !chatSession || !isJsonAgent(session.agentType)) return null;
+  if (contextUsageInFlight.has(sessionId)) return chatSession.contextUsage ?? null;
+  contextUsageInFlight.add(sessionId);
+  try {
+    const usage = await controlRequest<ContextUsage>(sessionId, { subtype: "get_context_usage" }, 15000);
+    if (!usage || typeof usage.totalTokens !== "number") return null;
+    usage.fetchedAt = Date.now();
+    chatSession.contextUsage = usage;
+    if (usage.totalTokens > 0) chatSession.totalInputTokens = usage.totalTokens;
+    if (usage.maxTokens > 0) chatSession.contextWindow = usage.maxTokens;
+    updateContextIndicator(chatSession);
+    return usage;
+  } catch (err) {
+    console.warn("get_context_usage failed:", err);
+    return null;
+  } finally {
+    contextUsageInFlight.delete(sessionId);
+  }
+}
+
+/** HTML for the CLI's per-category breakdown, for the context modal */
+function renderContextBreakdown(usage: ContextUsage): string {
+  const rows = (usage.categories ?? [])
+    .filter((c) => c.id !== "free_space" && c.tokens > 0)
+    .sort((a, b) => b.tokens - a.tokens)
+    .map((c) => {
+      const deferred = c.kind === "deferred" || c.isDeferred;
+      const pct = usage.maxTokens ? ((c.tokens / usage.maxTokens) * 100).toFixed(1) : "";
+      return `<tr class="${deferred ? "deferred" : ""}"><td>${escapeHtml(c.name)}</td><td>${formatTokens(c.tokens)}</td><td>${deferred ? "not loaded" : `${pct}%`}</td></tr>`;
+    }).join("");
+  const mb = usage.messageBreakdown;
+  const tools = (mb?.toolCallsByType ?? [])
+    .map((t) => ({ name: t.name, tokens: (t.callTokens || 0) + (t.resultTokens || 0) }))
+    .filter((t) => t.tokens > 0)
+    .sort((a, b) => b.tokens - a.tokens)
+    .slice(0, 6);
+  const toolRows = tools.map((t) => `<tr><td>${escapeHtml(t.name)}</td><td>${formatTokens(t.tokens)}</td><td></td></tr>`).join("");
+  const memory = (usage.memoryFiles ?? []).filter((m) => m.tokens > 0)
+    .map((m) => `<tr><td title="${escapeHtml(m.path)}">${escapeHtml(m.path.split("/").slice(-2).join("/"))}</td><td>${formatTokens(m.tokens)}</td><td></td></tr>`).join("");
+  const compactNote = usage.isAutoCompactEnabled === false
+    ? "Auto-compact is off."
+    : usage.autoCompactThreshold ? `Auto-compact at ${formatTokens(usage.autoCompactThreshold)}.` : "";
+  return `
+    <table class="context-breakdown">
+      <thead><tr><th>Category</th><th>Tokens</th><th>Window</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+    ${toolRows ? `<div class="context-breakdown-title">Largest tools in the conversation</div><table class="context-breakdown"><tbody>${toolRows}</tbody></table>` : ""}
+    ${memory ? `<div class="context-breakdown-title">Memory files</div><table class="context-breakdown"><tbody>${memory}</tbody></table>` : ""}
+    <div class="context-hint">From Claude Code's own accounting. ${compactNote}</div>`;
+}
+
+/**
+ * The CLI is retrying a failed API call. Show it in the status line, so a
+ * turn stuck behind 529s or rate limits doesn't pass for a long think.
+ */
+function showApiRetryStatus(chatSession: ChatSession, message: ClaudeJsonMessage) {
+  const parts = [`API retry ${message.attempt ?? "?"}${message.max_retries ? `/${message.max_retries}` : ""}`];
+  const err = typeof message.error === "string" ? message.error : "";
+  if (message.error_status || err) parts.push([message.error_status, err].filter(Boolean).join(" "));
+  if (message.retry_delay_ms) parts.push(`next in ${Math.round(message.retry_delay_ms / 1000)}s`);
+  chatSession.statusEl.textContent = parts.join(" · ");
+  chatSession.statusEl.className = "chat-status error";
+}
+
+/**
+ * Switch a running chat session's model in place with the CLI's set_model.
+ * No restart, so the conversation can't be lost the way a kill + --resume
+ * could lose it. session.command must already carry the new --model (or none,
+ * for the default) - it is saved here so later restarts launch on the same
+ * model. Returns false when the session isn't running or the CLI refused, and
+ * the caller falls back to restarting.
+ */
+async function switchModelLive(sessionId: string, modelId: string | null): Promise<boolean> {
+  const session = sessions.get(sessionId);
+  const chatSession = chatSessions.get(sessionId);
+  if (!session || !chatSession || !session.isRunning || session.agentType !== "claude-json") return false;
+  let resolved: string | undefined;
+  try {
+    const r = await controlRequest<{ model?: string }>(sessionId, { subtype: "set_model", model: modelId ?? "default" }, 20000);
+    resolved = r?.model;
+  } catch (err) {
+    addChatMessage(sessionId, {
+      type: "system",
+      result: `Couldn't switch in place (${err instanceof Error ? err.message : err}) - restarting the session on the new model instead.`,
+    });
+    return false;
+  }
+  await saveSessionToDb(session);
+  // A real assistant turn re-confirms the model; until then it's what the CLI said
+  sessionModelConfirmed.delete(sessionId);
+  sessionModelMismatchWarned.delete(sessionId);
+  if (resolved) chatSession.model = resolved;
+  chatSession.contextWindow = undefined;
+  chatSession.contextUsage = undefined;
+  updateModelIndicator(sessionId);
+  updateContextIndicator(chatSession);
+  void refreshContextUsage(sessionId);
+  const label = modelId ?? "the default model";
+  addChatMessage(sessionId, {
+    type: "system",
+    result: `Switched to **${label}**${resolved && resolved !== modelId ? ` (\`${resolved}\`)` : ""} in place - same session, no restart.` +
+      (chatSession.isProcessing ? " The turn in progress uses it from its next step." : ""),
+  });
+  return true;
+}
+
+/**
+ * ⌘/Ctrl+Enter while a turn is running: stop it, then send what's typed.
+ * Plain Enter mid-turn still queues the message, and the CLI folds it in at
+ * the next tool-call boundary - fine for a "btw", useless when the turn is
+ * stuck in one long step.
+ */
+async function interruptAndSend(sessionId: string) {
+  const chatSession = chatSessions.get(sessionId);
+  if (!chatSession) return;
+  if (!chatSession.isProcessing) {
+    await sendChatMessage(sessionId);
+    return;
+  }
+  if (!chatSession.inputEl.value.trim() && chatSession.pendingImages.length === 0) {
+    await interruptSession(sessionId);
+    return;
+  }
+  await interruptSession(sessionId);
+  // The backend's SIGINT fallback fires at 10s; give it a little past that
+  await waitForTurnEnd(sessionId, 15000);
+  await sendChatMessage(sessionId);
 }
 
 /**
@@ -6288,15 +6794,33 @@ async function sendChatMessage(sessionId: string) {
   // Add user message to UI (with images if any)
   // Stamped here rather than in Rust: what the user types never passes through
   // the stdout reader, so this is its only arrival point.
-  addChatMessage(sessionId, { type: "user", result: message, images: userImages, received_at: Date.now() });
+  //
+  // The uuid goes to the CLI too, which echoes it back (--replay-user-messages)
+  // once the message has actually entered the conversation. Mid-turn that is
+  // only at the next tool-call boundary, so until then the bubble says queued.
+  const messageUuid = crypto.randomUUID();
+  const wasBusy = chatSession.isProcessing && session.isRunning;
+  const userMessage: ClaudeJsonMessage = { type: "user", result: message, images: userImages, received_at: Date.now(), uuid: messageUuid };
+  clearPromptSuggestion(chatSession);
+  // A queued message is saved when the CLI takes it in, not now: it can
+  // still be cancelled, and then it was never part of the conversation
+  addChatMessage(sessionId, userMessage, !wasBusy);
+  if (wasBusy) {
+    if (!chatSession.queued) chatSession.queued = new Map();
+    chatSession.queued.set(messageUuid, { uuid: messageUuid, text: message, message: userMessage });
+    markUserMessageQueued(chatSession, messageUuid);
+    renderQueue(sessionId);
+  }
 
-  // Show thinking indicator and reset stats
+  // Show thinking indicator; a message joining a running turn keeps its stats
   chatSession.isProcessing = true;
-  chatSession.toolUseCount = 0;
-  chatSession.streamingTokens = 0;
-  chatSession.startTime = Date.now();
-  chatSession.statusEl.textContent = "Starting...";
-  chatSession.statusEl.className = "chat-status";
+  if (!wasBusy) {
+    chatSession.toolUseCount = 0;
+    chatSession.streamingTokens = 0;
+    chatSession.startTime = Date.now();
+    chatSession.statusEl.textContent = "Starting...";
+    chatSession.statusEl.className = "chat-status";
+  }
   updateSessionActivityIndicator(sessionId, true);
   const thinkingEl = chatSession.containerEl.querySelector(".chat-thinking") as HTMLElement;
   if (thinkingEl) thinkingEl.style.display = "flex";
@@ -6341,7 +6865,7 @@ async function sendChatMessage(sessionId: string) {
     }
   }
 
-  chatSession.statusEl.textContent = "Thinking...";
+  if (!wasBusy) chatSession.statusEl.textContent = "Thinking...";
 
   // Build message content - either string or array with images
   let messageContent: string | Array<{type: string; text?: string; source?: {type: string; media_type: string; data: string}}>;
@@ -6375,6 +6899,7 @@ async function sendChatMessage(sessionId: string) {
   // Format: {"type":"user","message":{"role":"user","content":"..."}}
   const jsonMessage = JSON.stringify({
     type: "user",
+    uuid: messageUuid,
     message: {
       role: "user",
       content: messageContent,
@@ -7116,12 +7641,13 @@ function formatToolCall(toolName: string, input: Record<string, unknown>, cwd: s
 /**
  * Add a session event (resumed, stopped) to the chat
  */
-function addSessionEvent(sessionId: string, eventType: "resumed" | "stopped") {
+function addSessionEvent(sessionId: string, eventType: "resumed" | "stopped" | "interrupted") {
   const chatSession = chatSessions.get(sessionId);
   if (!chatSession) return;
 
   const timestamp = new Date().toLocaleTimeString();
-  const eventText = eventType === "resumed" ? "Session resumed" : "Session stopped";
+  const eventText = eventType === "resumed" ? "Session resumed"
+    : eventType === "interrupted" ? "Interrupted" : "Session stopped";
 
   // Create event message
   const eventMessage: ClaudeJsonMessage = {
@@ -8232,7 +8758,8 @@ function updateContextIndicator(chatSession: ChatSession, model?: string): void 
   // contextWindow (reported by the CLI) takes precedence anyway.
   const modelForContext = model || chatSession.model || "default";
   const maxContext = chatSession.contextWindow || MODEL_MAX_CONTEXT[modelForContext] || MODEL_MAX_CONTEXT.default;
-  const usableContext = maxContext - AUTOCOMPACT_BUFFER;
+  // The CLI's own auto-compact threshold when we have it, else an estimate
+  const usableContext = chatSession.contextUsage?.autoCompactThreshold || (maxContext - AUTOCOMPACT_BUFFER);
 
   const totalTokens = chatSession.totalInputTokens;
   const percentage = Math.round((totalTokens / usableContext) * 100);
@@ -8246,7 +8773,10 @@ function updateContextIndicator(chatSession: ChatSession, model?: string): void 
     chatSession.contextEl.className = "chat-context";
   } else {
     chatSession.contextEl.textContent = `${formatTokensCompact(totalTokens)} · ${percentage}%`;
-    chatSession.contextEl.title = `Context: ${formatTokens(totalTokens)}/${formatTokens(usableContext)} tokens (${percentage}% used)\nAuto-compact triggers at ~95%`;
+    const exact = chatSession.contextUsage?.fetchedAt
+      ? `\nExact as of ${new Date(chatSession.contextUsage.fetchedAt).toLocaleTimeString()} (from Claude Code); click for a breakdown`
+      : "\nEstimated from the last API call; click for details";
+    chatSession.contextEl.title = `Context: ${formatTokens(totalTokens)}/${formatTokens(usableContext)} tokens before auto-compact (${percentage}%)${exact}`;
 
     // Color coding based on remaining space
     if (percentLeft <= 10) {
@@ -8269,7 +8799,7 @@ function showContextDetails(sessionId: string): void {
 
   const modelForContext = activeModel(sessionId).id || "default";
   const maxContext = chatSession.contextWindow || MODEL_MAX_CONTEXT[modelForContext] || MODEL_MAX_CONTEXT.default;
-  const usableContext = maxContext - AUTOCOMPACT_BUFFER;
+  const usableContext = chatSession.contextUsage?.autoCompactThreshold || (maxContext - AUTOCOMPACT_BUFFER);
   const totalTokens = chatSession.totalInputTokens;
   const percentage = Math.round((totalTokens / usableContext) * 100);
   const percentLeft = Math.max(0, 100 - percentage);
@@ -8305,12 +8835,13 @@ function showContextDetails(sessionId: string): void {
         <div class="context-remaining ${percentLeft <= 10 ? 'critical' : percentLeft <= 25 ? 'warning' : ''}">
           <strong>${percentLeft}%</strong> remaining before auto-compact
         </div>
-        <div class="context-hint">
-          Use <code>/context</code> for detailed breakdown (MCP, tools, skills)
-        </div>
+        <div class="context-breakdown-slot">${
+          session.isRunning
+            ? (chatSession.contextUsage ? renderContextBreakdown(chatSession.contextUsage) : `<div class="context-hint">Loading breakdown…</div>`)
+            : `<div class="context-hint">Start the session for an exact breakdown.</div>`
+        }</div>
       </div>
       <div class="context-modal-footer">
-        <button class="context-action-btn details-btn">Show Details</button>
         <button class="context-action-btn compact-btn">Compact</button>
         <button class="context-action-btn reset-btn">Reset Context</button>
       </div>
@@ -8335,12 +8866,6 @@ function showContextDetails(sessionId: string): void {
   document.addEventListener("keydown", escHandler);
 
   // Action buttons
-  modal.querySelector(".details-btn")!.addEventListener("click", () => {
-    closeModal();
-    chatSession.inputEl.value = "/context";
-    sendChatMessage(sessionId);
-  });
-
   modal.querySelector(".compact-btn")!.addEventListener("click", () => {
     closeModal();
     chatSession.inputEl.value = "/compact";
@@ -8356,6 +8881,22 @@ function showContextDetails(sessionId: string): void {
   });
 
   document.body.appendChild(modal);
+
+  // Fresh numbers from the CLI; the modal opens on whatever was cached
+  if (session.isRunning) {
+    void refreshContextUsage(sessionId).then((usage) => {
+      const slot = modal.querySelector(".context-breakdown-slot");
+      if (!slot || !modal.isConnected) return;
+      if (usage) {
+        slot.innerHTML = renderContextBreakdown(usage);
+        const pct = Math.round((usage.totalTokens / (usage.autoCompactThreshold || usableContext)) * 100);
+        const stats = modal.querySelector(".context-stats");
+        if (stats) stats.textContent = `${formatTokens(usage.totalTokens)} / ${formatTokens(usage.autoCompactThreshold || usableContext)} tokens (${pct}%)`;
+      } else if (!chatSession.contextUsage) {
+        slot.innerHTML = `<div class="context-hint">Couldn't get a breakdown from Claude Code.</div>`;
+      }
+    });
+  }
 }
 
 /**
@@ -8984,7 +9525,7 @@ function buildMessageEl(chatSession: ChatSession, message: ClaudeJsonMessage): H
       }
       return null;
     }
-  } else if (message.type === "system" && (message.subtype === "resumed" || message.subtype === "stopped")) {
+  } else if (message.type === "system" && (message.subtype === "resumed" || message.subtype === "stopped" || message.subtype === "interrupted")) {
     // Session event (resumed/stopped) - use saved result which includes timestamp
     messageEl.classList.add("system", "session-event");
     messageEl.textContent = message.result || `--- Session ${message.subtype} ---`;
@@ -9374,6 +9915,7 @@ async function showSettingsModal(): Promise<void> {
   settingsReadAloudCheckbox.checked = appSettings.read_aloud_enabled ?? false;
   settingsActiveSessionsGroupCheckbox.checked = appSettings.show_active_sessions_group ?? true;
   settingsAiTitlesCheckbox.checked = appSettings.ai_titles_enabled ?? true;
+  settingsPromptSuggestionsCheckbox.checked = appSettings.prompt_suggestions_enabled ?? true;
   (document.getElementById("settings-idle-compact") as HTMLInputElement).checked = appSettings.idle_compact_enabled ?? true;
   (document.getElementById("settings-idle-compact-min") as HTMLInputElement).value =
     String(Math.round((appSettings.idle_compact_min_tokens ?? IDLE_COMPACT_DEFAULT_MIN_TOKENS) / 1000));
@@ -9523,6 +10065,7 @@ async function saveSettings(): Promise<void> {
     teams_reply_url: settingsTeamsReplyUrlInput.value || null,
     show_active_sessions_group: settingsActiveSessionsGroupCheckbox.checked,
     ai_titles_enabled: settingsAiTitlesCheckbox.checked,
+    prompt_suggestions_enabled: settingsPromptSuggestionsCheckbox.checked,
     idle_compact_enabled: (document.getElementById("settings-idle-compact") as HTMLInputElement).checked,
     idle_compact_min_tokens: (() => {
       const k = parseInt((document.getElementById("settings-idle-compact-min") as HTMLInputElement).value, 10);

@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useGlobalStore, useSessionStore } from '../../stores';
 import { websocketService } from '../../services/websocket';
 import { MessageList } from './MessageList';
@@ -6,6 +6,12 @@ import { ChatInput } from './ChatInput';
 
 interface ChatViewProps {
   sessionId: string;
+}
+
+function formatTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
 }
 
 export function ChatView({ sessionId }: ChatViewProps) {
@@ -20,6 +26,11 @@ export function ChatView({ sessionId }: ChatViewProps) {
   const session = sessions.get(sessionId);
   const status = sessionStatus.get(sessionId);
   const sessionMessages = messages.get(sessionId) || [];
+  const contextUsage = useSessionStore((s) => s.contextUsage.get(sessionId));
+  const [showContext, setShowContext] = useState(false);
+  // Measured against where auto-compact kicks in, like the desktop footer
+  const contextLimit = contextUsage ? contextUsage.autoCompactThreshold || contextUsage.maxTokens : 0;
+  const contextPct = contextUsage && contextLimit ? Math.round((contextUsage.totalTokens / contextLimit) * 100) : 0;
 
   // Subscribe to session on mount and on reconnect, unsubscribe on unmount
   useEffect(() => {
@@ -30,6 +41,12 @@ export function ChatView({ sessionId }: ChatViewProps) {
       websocketService.unsubscribe(sessionId);
     };
   }, [sessionId, isConnected]);
+
+  // Opening a running session: ask the CLI how full its context is
+  const isRunning = status?.running ?? false;
+  useEffect(() => {
+    if (isConnected && isRunning) void websocketService.refreshContextUsage(sessionId);
+  }, [sessionId, isConnected, isRunning]);
 
   const handleBack = () => {
     setActiveSession(null);
@@ -59,6 +76,16 @@ export function ChatView({ sessionId }: ChatViewProps) {
         {status?.isProcessing && (
           <div className="w-2.5 h-2.5 rounded-full bg-blue-500 animate-pulse" />
         )}
+        {contextUsage && (
+          <button
+            type="button"
+            onClick={() => setShowContext((v) => !v)}
+            title="Context used, as of the last turn"
+            className={`text-xs px-2 py-1 rounded border border-[#3c3c3c] tabular-nums ${contextPct >= 90 ? 'text-red-400' : contextPct >= 70 ? 'text-yellow-400' : 'text-gray-400'}`}
+          >
+            {formatTokens(contextUsage.totalTokens)} · {contextPct}%
+          </button>
+        )}
         <button
           type="button"
           onClick={() => setActivityExpanded(sessionId, !activityExpanded)}
@@ -69,6 +96,30 @@ export function ChatView({ sessionId }: ChatViewProps) {
           {activityExpanded ? '⊟' : '⊞'}
         </button>
       </div>
+
+      {showContext && contextUsage && (
+        <div className="mx-3 mt-2 p-3 rounded-lg bg-[#222] border border-[#3c3c3c] text-sm text-gray-300">
+          <div className="flex justify-between mb-2">
+            <span>
+              {formatTokens(contextUsage.totalTokens)} of {formatTokens(contextLimit)}
+              {contextUsage.autoCompactThreshold ? ' before auto-compact' : ''}
+            </span>
+            <button onClick={() => setShowContext(false)} className="text-gray-500" aria-label="Close">✕</button>
+          </div>
+          {(contextUsage.categories ?? [])
+            .filter((c) => c.tokens > 0)
+            .sort((a, b) => b.tokens - a.tokens)
+            .map((c) => (
+              <div key={c.name} className={`flex justify-between py-0.5 ${c.isDeferred ? 'text-gray-600' : ''}`}>
+                <span className="truncate">{c.name}{c.isDeferred ? ' (not loaded)' : ''}</span>
+                <span className="tabular-nums">{formatTokens(c.tokens)}</span>
+              </div>
+            ))}
+          <div className="text-xs text-gray-500 mt-2">
+            {contextUsage.model ? `${contextUsage.model} · ` : ''}as of {new Date(contextUsage.fetchedAt).toLocaleTimeString()}
+          </div>
+        </div>
+      )}
 
       {/* Back-to-search pill: visible when the user landed here via a
           search hit. Tap returns to the SearchPanel pre-filled with the

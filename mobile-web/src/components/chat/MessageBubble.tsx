@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { marked } from 'marked';
 import type { Message, TextContent, ToolUseContent } from '../../types';
+import { useSessionStore } from '../../stores';
 
 // Configure marked for safe rendering
 marked.setOptions({
@@ -41,6 +42,10 @@ export function MessageBubble({ message }: MessageBubbleProps) {
 
   if (message.type === 'user') {
     return <UserMessageContent message={message} />;
+  }
+
+  if (message.type === 'system' && message.subtype === 'side_question') {
+    return <SideQuestion message={message} />;
   }
 
   if (message.type === 'assistant' && message.message?.content) {
@@ -113,8 +118,30 @@ export function MessageBubble({ message }: MessageBubbleProps) {
   return null;
 }
 
+function SideQuestion({ message }: { message: Message }) {
+  const html = useMemo(() => (message.answer ? (marked.parse(message.answer) as string) : ''), [message.answer]);
+  return (
+    <div className="px-4 py-2">
+      <div className="border-l-2 border-[#c586c0] bg-[#2a2433] rounded-r-lg px-3 py-2">
+        <div className="text-xs text-[#c586c0] mb-1">/btw · {message.question}</div>
+        {message.answer ? (
+          <div className="markdown-content text-sm text-gray-200 break-words" dangerouslySetInnerHTML={{ __html: html }} />
+        ) : (
+          <div className="text-sm text-gray-500 animate-pulse">Thinking…</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function UserMessageContent({ message }: { message: Message }) {
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+  const uuid = message.uuid;
+  const isQueued = useSessionStore((s) => {
+    if (!uuid) return false;
+    for (const list of s.queued.values()) if (list.some((q) => q.uuid === uuid)) return true;
+    return false;
+  });
   const text = extractUserText(message);
   const images = message.images || extractUserImages(message);
 
@@ -123,8 +150,8 @@ function UserMessageContent({ message }: { message: Message }) {
   return (
     <>
       {lightboxSrc && <ImageLightbox src={lightboxSrc} onClose={() => setLightboxSrc(null)} />}
-      <div className="px-4 py-2 flex justify-end">
-        <div className="max-w-[85%] bg-[#0e9fd8] text-white rounded-2xl rounded-br px-4 py-2">
+      <div className="px-4 py-2 flex flex-col items-end">
+        <div className={`max-w-[85%] text-white rounded-2xl rounded-br px-4 py-2 ${isQueued ? 'bg-[#0e9fd8]/40 border border-dashed border-[#0e9fd8]' : 'bg-[#0e9fd8]'}`}>
           {images.length > 0 && (
             <div className="flex flex-wrap gap-2 mb-2">
               {images.map((img, i) => {
@@ -143,6 +170,7 @@ function UserMessageContent({ message }: { message: Message }) {
           )}
           {text && <div className="whitespace-pre-wrap break-words">{text}</div>}
         </div>
+        {isQueued && <div className="text-[11px] text-gray-500 mt-0.5">Queued</div>}
       </div>
     </>
   );

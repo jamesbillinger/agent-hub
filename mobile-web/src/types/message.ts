@@ -30,7 +30,7 @@ export type ContentBlock = TextContent | ToolUseContent | ToolResultContent | Im
 
 export interface Message {
   type: 'system' | 'user' | 'assistant' | 'result';
-  subtype?: 'init' | 'success' | 'error' | 'resumed' | 'stopped' | 'status' | 'compact_boundary' | 'local_command';
+  subtype?: 'init' | 'success' | 'error' | 'resumed' | 'stopped' | 'status' | 'compact_boundary' | 'local_command' | 'side_question';
   session_id?: string;
   uuid?: string;
   parentUuid?: string;
@@ -53,6 +53,10 @@ export interface Message {
   is_error?: boolean;
   model?: string;
   cwd?: string;
+  // A /btw side question asked from this device (subtype side_question)
+  question?: string;
+  answer?: string;
+  localId?: string;
   // For local user messages with images
   images?: Array<{ mediaType: string; base64Data: string }>;
 }

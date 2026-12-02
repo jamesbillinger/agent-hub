@@ -342,6 +342,13 @@
             <p class="form-hint">After a turn ends, a short Haiku call writes a one-line subtitle for the session ("Auctria Stripe setup") under its name. Uses your Claude login, refreshed as the conversation moves on.</p>
           </div>
           <div class="form-group checkbox-group">
+            <label for="settings-prompt-suggestions">
+              <input type="checkbox" id="settings-prompt-suggestions" checked />
+              Suggest the next prompt
+            </label>
+            <p class="form-hint">After each turn Claude Code predicts what you'll ask next and shows it in the empty message box; press Tab to use it. Takes effect when a session's process next starts.</p>
+          </div>
+          <div class="form-group checkbox-group">
             <label for="settings-idle-compact">
               <input type="checkbox" id="settings-idle-compact" checked />
               Compact idle sessions before their cache expires
