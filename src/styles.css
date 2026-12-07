@@ -4722,3 +4722,88 @@ code.local-path {
   text-decoration: underline;
   color: var(--accent-blue-bright, #6cb6ff);
 }
+
+/* claude.ai artifacts: a card at each artifact's newest version, and a
+   per-session list behind the footer's 📄 button */
+.chat-message.artifact-card {
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-color);
+  border-left: 3px solid var(--accent-primary);
+  background: rgba(127, 127, 127, 0.06);
+  white-space: normal;
+}
+.artifact-card .artifact-icon {
+  font-size: 18px;
+}
+.artifact-card .artifact-main,
+.artifacts-popover-item {
+  min-width: 0;
+}
+.artifact-card .artifact-main {
+  flex: 1;
+}
+.artifact-title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.artifact-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.artifact-card button,
+.chat-artifacts-btn {
+  background: transparent;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  color: var(--text-muted);
+  font-size: 11px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+.chat-artifacts-btn {
+  padding: 1px 6px;
+}
+.artifact-card .artifact-open {
+  color: var(--accent-primary);
+  border-color: var(--accent-primary);
+}
+.artifact-card button:hover,
+.chat-artifacts-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--accent-primary);
+}
+.chat-footer {
+  position: relative;
+}
+.artifacts-popover {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  z-index: 50;
+  width: 320px;
+  max-height: 320px;
+  overflow-y: auto;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  padding: 4px 0;
+}
+.artifacts-popover-header {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 4px 12px 6px;
+}
+.artifacts-popover-item {
+  padding: 6px 12px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.artifacts-popover-item:hover {
+  background: rgba(127, 127, 127, 0.12);
+}

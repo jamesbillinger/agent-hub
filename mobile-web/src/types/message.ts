@@ -30,7 +30,7 @@ export type ContentBlock = TextContent | ToolUseContent | ToolResultContent | Im
 
 export interface Message {
   type: 'system' | 'user' | 'assistant' | 'result';
-  subtype?: 'init' | 'success' | 'error' | 'resumed' | 'stopped' | 'status' | 'compact_boundary' | 'local_command' | 'side_question';
+  subtype?: 'init' | 'success' | 'error' | 'resumed' | 'stopped' | 'status' | 'compact_boundary' | 'local_command' | 'side_question' | 'artifact';
   session_id?: string;
   uuid?: string;
   parentUuid?: string;
@@ -57,6 +57,8 @@ export interface Message {
   question?: string;
   answer?: string;
   localId?: string;
+  // A card for a claude.ai artifact (subtype artifact; see utils/artifacts.ts)
+  artifact?: import('../utils/artifacts').ArtifactInfo;
   // For local user messages with images
   images?: Array<{ mediaType: string; base64Data: string }>;
 }

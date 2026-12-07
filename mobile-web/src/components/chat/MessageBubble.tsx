@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { marked } from 'marked';
 import type { Message, TextContent, ToolUseContent } from '../../types';
 import { useSessionStore } from '../../stores';
+import { artifactMeta } from '../../utils/artifacts';
 
 // Configure marked for safe rendering
 marked.setOptions({
@@ -42,6 +43,27 @@ export function MessageBubble({ message }: MessageBubbleProps) {
 
   if (message.type === 'user') {
     return <UserMessageContent message={message} />;
+  }
+
+  if (message.type === 'system' && message.subtype === 'artifact' && message.artifact) {
+    const a = message.artifact;
+    return (
+      <div className="px-4 py-2">
+        <a
+          href={a.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="flex items-center gap-3 border border-[#3c3c3c] border-l-[3px] border-l-[#0e9fd8] bg-[#222] rounded-r-lg px-3 py-2"
+        >
+          <span className="text-lg">📄</span>
+          <span className="flex-1 min-w-0">
+            <span className="block text-gray-200 font-medium truncate">{a.title}</span>
+            <span className="block text-xs text-gray-500">{artifactMeta(a)}</span>
+          </span>
+          <span className="text-sm text-[#0e9fd8]">Open ›</span>
+        </a>
+      </div>
+    );
   }
 
   if (message.type === 'system' && message.subtype === 'side_question') {

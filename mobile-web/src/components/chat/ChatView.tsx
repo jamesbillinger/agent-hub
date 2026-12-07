@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { artifactMeta, withArtifactCards } from '../../utils/artifacts';
 import { useGlobalStore, useSessionStore } from '../../stores';
 import { websocketService } from '../../services/websocket';
 import { MessageList } from './MessageList';
@@ -25,7 +26,10 @@ export function ChatView({ sessionId }: ChatViewProps) {
 
   const session = sessions.get(sessionId);
   const status = sessionStatus.get(sessionId);
-  const sessionMessages = messages.get(sessionId) || [];
+  const rawMessages = messages.get(sessionId);
+  // Artifact cards are spliced into the transcript; the list feeds the header chip
+  const { messages: sessionMessages, artifacts } = useMemo(() => withArtifactCards(rawMessages ?? []), [rawMessages]);
+  const [showArtifacts, setShowArtifacts] = useState(false);
   const contextUsage = useSessionStore((s) => s.contextUsage.get(sessionId));
   const [showContext, setShowContext] = useState(false);
   // Measured against where auto-compact kicks in, like the desktop footer
@@ -76,6 +80,16 @@ export function ChatView({ sessionId }: ChatViewProps) {
         {status?.isProcessing && (
           <div className="w-2.5 h-2.5 rounded-full bg-blue-500 animate-pulse" />
         )}
+        {artifacts.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setShowArtifacts((v) => !v)}
+            title="Artifacts published in this session"
+            className="text-xs px-2 py-1 rounded border border-[#3c3c3c] text-gray-400"
+          >
+            📄 {artifacts.length}
+          </button>
+        )}
         {contextUsage && (
           <button
             type="button"
@@ -96,6 +110,28 @@ export function ChatView({ sessionId }: ChatViewProps) {
           {activityExpanded ? '⊟' : '⊞'}
         </button>
       </div>
+
+      {showArtifacts && artifacts.length > 0 && (
+        <div className="mx-3 mt-2 p-2 rounded-lg bg-[#222] border border-[#3c3c3c] text-sm text-gray-300">
+          <div className="flex justify-between px-1 mb-1">
+            <span className="text-xs text-gray-500">Artifacts in this session</span>
+            <button onClick={() => setShowArtifacts(false)} className="text-gray-500" aria-label="Close">✕</button>
+          </div>
+          {artifacts.map((a) => (
+            <a
+              key={a.url}
+              href={a.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => setShowArtifacts(false)}
+              className="block px-1 py-1.5 rounded hover:bg-[#2a2a2a]"
+            >
+              <div className="text-gray-200 truncate">{a.title}</div>
+              <div className="text-xs text-gray-500">{artifactMeta(a) || 'linked'}</div>
+            </a>
+          ))}
+        </div>
+      )}
 
       {showContext && contextUsage && (
         <div className="mx-3 mt-2 p-3 rounded-lg bg-[#222] border border-[#3c3c3c] text-sm text-gray-300">

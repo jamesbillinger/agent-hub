@@ -500,6 +500,24 @@ interface ChatSession {
   contextUsage?: ContextUsage;
   // The CLI's guess at the next prompt (--prompt-suggestions); Tab accepts
   suggestion?: string;
+  // claude.ai artifacts this session published, keyed by URL (see trackArtifacts)
+  artifacts?: Map<string, ArtifactInfo>;
+  // Artifact tool calls awaiting their result, by tool_use id
+  artifactCalls?: Map<string, Record<string, unknown>>;
+  // Artifacts published since the last card was placed: their cards go in
+  // before the next readable message, so they don't split a run of tool calls
+  artifactsPending?: Set<string>;
+}
+
+interface ArtifactInfo {
+  url: string;
+  slug?: string;
+  title: string;
+  seq?: number;
+  read?: string;
+  updatedAt?: number;
+  // Seen only as a link in Claude's text, not from a publish result
+  mentionedOnly?: boolean;
 }
 
 interface QueuedMessage {
@@ -5699,6 +5717,7 @@ async function initializeChatView(session: Session): Promise<ChatSession> {
       <div class="chat-model" title="Active model"></div>
       <div class="chat-context" title="Context usage">—</div>
       <div class="chat-background" title="Background tasks"></div>
+      <button class="chat-artifacts-btn" style="display: none;" title="Artifacts published in this session"></button>
       <button class="chat-activity-toggle" title="Show all tool calls and subagent output instead of rolling them up">⊞ activity</button>
       <button class="chat-popout-btn" title="Open this session in its own window">⧉</button>
     </div>
@@ -5754,6 +5773,12 @@ async function initializeChatView(session: Session): Promise<ChatSession> {
 
   const popoutBtn = containerEl.querySelector(".chat-popout-btn") as HTMLButtonElement;
   popoutBtn.addEventListener("click", () => popOutSession(session.id));
+
+  const artifactsBtn = containerEl.querySelector(".chat-artifacts-btn") as HTMLButtonElement;
+  artifactsBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleArtifactsList(chatSession, artifactsBtn);
+  });
 
   const activityToggle = containerEl.querySelector(".chat-activity-toggle") as HTMLButtonElement;
   activityToggle.addEventListener("click", () => {
@@ -6458,6 +6483,208 @@ async function askSideQuestion(sessionId: string, question: string) {
   } catch (err) {
     answerEl.textContent = `Failed: ${err instanceof Error ? err.message : err}`;
   }
+}
+
+// ============================================
+// claude.ai artifacts
+// ============================================
+//
+// Sessions publish pages through the claude-artifacts MCP server. claude.ai
+// refuses to be framed (frame-ancestors 'self'), so an artifact opens in the
+// browser; what Agent Hub adds is finding it again: a card in the transcript
+// at its latest version, and a per-session list in the footer.
+
+const ARTIFACT_TOOLS = new Set([
+  "mcp__claude-artifacts__create_from_type",
+  "mcp__claude-artifacts__publish_version",
+  "mcp__claude-artifacts__publish_files",
+  "mcp__claude-artifacts__edit_version",
+]);
+const ARTIFACT_URL_RE = /https:\/\/claude\.ai\/artifact\/[A-Za-z0-9_-]+/g;
+
+/** The JSON object in a tool result's text, if there is one */
+function parseToolResultJson(content: unknown): Record<string, unknown> | null {
+  // Results can carry several text blocks (the JSON, then a note), so each
+  // is tried on its own
+  const texts = typeof content === "string"
+    ? [content]
+    : Array.isArray(content)
+      ? content.map((c: any) => (c?.type === "text" && typeof c.text === "string" ? c.text : ""))
+      : [];
+  for (const text of texts) {
+    const start = text.indexOf("{");
+    if (start < 0) continue;
+    try {
+      const v = JSON.parse(text.slice(start));
+      if (v && typeof v === "object") return v;
+    } catch {
+      // not this block
+    }
+  }
+  return null;
+}
+
+function messageTime(message: ClaudeJsonMessage): number | undefined {
+  if (typeof message.received_at === "number") return message.received_at;
+  const ts = (message as { timestamp?: string }).timestamp;
+  const t = ts ? Date.parse(ts) : NaN;
+  return isNaN(t) ? undefined : t;
+}
+
+/** Note artifact tool calls, their results, and artifact links in Claude's text */
+function trackArtifacts(chatSession: ChatSession, message: ClaudeJsonMessage): void {
+  const content = message.message?.content;
+  if (!Array.isArray(content)) return;
+  for (const block of content as any[]) {
+    if (message.type === "assistant" && block?.type === "tool_use" && ARTIFACT_TOOLS.has(block.name)) {
+      (chatSession.artifactCalls ??= new Map()).set(block.id, (block.input ?? {}) as Record<string, unknown>);
+    } else if (message.type === "assistant" && block?.type === "text" && typeof block.text === "string" && block.text.includes("claude.ai/artifact/")) {
+      for (const m of block.text.matchAll(ARTIFACT_URL_RE)) {
+        const url = m[0];
+        if (chatSession.artifacts?.has(url)) continue;
+        // [Title](url) gives a name; a bare link doesn't
+        const linked = block.text.match(new RegExp(`\\[([^\\]]+)\\]\\(${url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\)`));
+        (chatSession.artifacts ??= new Map()).set(url, {
+          url,
+          title: linked?.[1] ?? "Artifact",
+          updatedAt: messageTime(message),
+          mentionedOnly: true,
+        });
+        updateArtifactsButton(chatSession);
+      }
+    } else if (message.type === "user" && block?.type === "tool_result" && chatSession.artifactCalls?.has(block.tool_use_id)) {
+      const input = chatSession.artifactCalls.get(block.tool_use_id)!;
+      chatSession.artifactCalls.delete(block.tool_use_id);
+      if (block.is_error) continue;
+      const r = parseToolResultJson(block.content);
+      const url = typeof r?.url === "string" ? r.url : null;
+      if (!r || !url) continue;
+      const artifacts = (chatSession.artifacts ??= new Map());
+      const slug = typeof r.slug === "string" ? r.slug : undefined;
+      const known = artifacts.get(url) ?? [...artifacts.values()].find((a) => slug && a.slug === slug);
+      const title = (typeof r.title === "string" && r.title)
+        || (typeof input.title === "string" && input.title)
+        || (known && !known.mentionedOnly ? known.title : "")
+        || "Untitled artifact";
+      const updated = typeof r.updated_at === "string" ? Date.parse(r.updated_at) : NaN;
+      artifacts.set(url, {
+        url,
+        slug,
+        title,
+        seq: typeof r.seq === "number" ? r.seq : known?.seq,
+        read: typeof r.read === "string" ? r.read : known?.read,
+        updatedAt: isNaN(updated) ? messageTime(message) : updated,
+      });
+      (chatSession.artifactsPending ??= new Set()).add(url);
+      updateArtifactsButton(chatSession);
+    }
+  }
+}
+
+function artifactAudience(read?: string): string {
+  switch (read) {
+    case "owner": return "private";
+    case "users": return "shared";
+    case "org": return "shared with org";
+    case "public": return "public link";
+    default: return "";
+  }
+}
+
+function artifactMeta(a: ArtifactInfo): string {
+  const parts: string[] = [];
+  if (a.seq) parts.push(`v${a.seq}`);
+  const audience = artifactAudience(a.read);
+  if (audience) parts.push(audience);
+  if (a.updatedAt) {
+    const d = new Date(a.updatedAt);
+    const sameDay = d.toDateString() === new Date().toDateString();
+    parts.push(sameDay ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : d.toLocaleDateString([], { month: "short", day: "numeric" }));
+  }
+  return parts.join(" · ");
+}
+
+function openArtifact(url: string): void {
+  openUrl(url).catch((err) => console.error("Failed to open artifact:", url, err));
+}
+
+/** Place the cards of artifacts published since the last readable message */
+function placeArtifactCards(chatSession: ChatSession): void {
+  const pending = chatSession.artifactsPending;
+  if (!pending?.size) return;
+  chatSession.artifactsPending = new Set();
+  for (const url of pending) {
+    const a = chatSession.artifacts?.get(url);
+    if (!a) continue;
+    // One card per artifact, at its newest version
+    chatSession.messagesEl.querySelectorAll<HTMLElement>(".artifact-card").forEach((el) => {
+      if (el.dataset.artifactUrl === url) el.remove();
+    });
+    chatSession.earlierEls = chatSession.earlierEls.filter((el) => el.dataset.artifactUrl !== url);
+
+    const card = document.createElement("div");
+    card.className = "chat-message artifact-card";
+    card.dataset.artifactUrl = url;
+    card.innerHTML = `
+      <span class="artifact-icon">📄</span>
+      <div class="artifact-main">
+        <div class="artifact-title">${escapeHtml(a.title)}</div>
+        <div class="artifact-meta">${escapeHtml(artifactMeta(a))}</div>
+      </div>
+      <button class="artifact-open" title="${escapeHtml(url)}">Open</button>
+      <button class="artifact-copy" title="Copy link">Copy link</button>`;
+    card.querySelector(".artifact-open")!.addEventListener("click", () => openArtifact(url));
+    const copyBtn = card.querySelector(".artifact-copy") as HTMLButtonElement;
+    copyBtn.addEventListener("click", () => {
+      void navigator.clipboard.writeText(url).then(() => {
+        copyBtn.textContent = "Copied";
+        window.setTimeout(() => (copyBtn.textContent = "Copy link"), 1200);
+      });
+    });
+    closeActivityGroup(chatSession);
+    chatSession.messagesEl.appendChild(card);
+  }
+}
+
+function updateArtifactsButton(chatSession: ChatSession): void {
+  const btn = chatSession.containerEl.querySelector(".chat-artifacts-btn") as HTMLButtonElement | null;
+  if (!btn) return;
+  const n = chatSession.artifacts?.size ?? 0;
+  btn.style.display = n ? "" : "none";
+  btn.textContent = `📄 ${n}`;
+  btn.title = `${n} artifact${n === 1 ? "" : "s"} in this session`;
+}
+
+function toggleArtifactsList(chatSession: ChatSession, anchor: HTMLElement): void {
+  const existing = chatSession.containerEl.querySelector(".artifacts-popover");
+  if (existing) {
+    existing.remove();
+    return;
+  }
+  const list = [...(chatSession.artifacts?.values() ?? [])].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  if (list.length === 0) return;
+  const pop = document.createElement("div");
+  pop.className = "artifacts-popover";
+  pop.innerHTML = `<div class="artifacts-popover-header">Artifacts in this session</div>` + list.map((a) => `
+    <div class="artifacts-popover-item" data-url="${escapeHtml(a.url)}" title="${escapeHtml(a.url)}">
+      <div class="artifact-title">${escapeHtml(a.title)}</div>
+      <div class="artifact-meta">${escapeHtml(artifactMeta(a) || "linked")}</div>
+    </div>`).join("");
+  pop.querySelectorAll<HTMLElement>(".artifacts-popover-item").forEach((item) => {
+    item.addEventListener("click", () => {
+      openArtifact(item.dataset.url!);
+      pop.remove();
+    });
+  });
+  const footer = anchor.closest(".chat-footer") as HTMLElement;
+  footer.appendChild(pop);
+  pop.style.left = `${Math.max(0, anchor.offsetLeft + anchor.offsetWidth - pop.offsetWidth)}px`;
+  const close = (e: MouseEvent) => {
+    if (pop.contains(e.target as Node)) return;
+    pop.remove();
+    document.removeEventListener("click", close);
+  };
+  window.setTimeout(() => document.addEventListener("click", close), 0);
 }
 
 // ============================================
@@ -7677,6 +7904,10 @@ function addChatMessage(sessionId: string, message: ClaudeJsonMessage, persist =
     perfEnd(`addChatMessage:${message.type}`);
     return;
   }
+
+  trackArtifacts(chatSession, message);
+  // Turn over: nothing readable may follow, so cards waiting for one go in now
+  if (message.type === "result") placeArtifactCards(chatSession);
 
   // For init messages, only save the first one - ignore subsequent ones
   if (message.type === "system" && message.subtype === "init") {
@@ -9260,6 +9491,7 @@ async function loadChatMessages(sessionId: string, chatSession: ChatSession): Pr
             renderChatMessage(chatSession, msg);
           }
           if (chatSession.activityGroup) flushPendingActivity(chatSession, chatSession.activityGroup);
+          placeArtifactCards(chatSession);
           return;
         }
       } catch {
@@ -9335,6 +9567,7 @@ async function loadChatMessages(sessionId: string, chatSession: ChatSession): Pr
       }
       // The last group is the live tail - it stays open, so build it now
       if (chatSession.activityGroup) flushPendingActivity(chatSession, chatSession.activityGroup);
+      placeArtifactCards(chatSession);
     }
   } catch (err) {
     console.error("Failed to load chat messages:", err);
@@ -9347,6 +9580,7 @@ async function loadChatMessages(sessionId: string, chatSession: ChatSession): Pr
  * so a 19k-message session doesn't cost 19k DOM nodes up front.
  */
 function renderChatMessage(chatSession: ChatSession, message: ClaudeJsonMessage): void {
+  trackArtifacts(chatSession, message);
   const altitude = messageAltitude(message);
   if (altitude === "hidden") return;
   if (altitude === "activity" && !chatSession.activityExpanded) {
@@ -9608,6 +9842,7 @@ function placeMessageEl(chatSession: ChatSession, messageEl: HTMLElement, messag
     renderGroupHeader(group);
     return;
   }
+  placeArtifactCards(chatSession);
   closeActivityGroup(chatSession);
   chatSession.messagesEl.appendChild(messageEl);
 }
