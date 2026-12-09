@@ -214,7 +214,7 @@ pub fn db_list(include_closed: bool) -> Vec<PrReview> {
 }
 
 /// The PR row that owns a session, if any.
-#[allow(dead_code)] // used by the PR window (step 2)
+#[allow(dead_code)]
 pub fn db_find_by_session(session_id: &str) -> Option<PrReview> {
     let conn = DB_CONNECTION.lock();
     conn.query_row(
@@ -961,6 +961,129 @@ pub fn set_ignored(repo: &str, number: i64, ignored: bool) -> Result<PrReview, S
 }
 
 // ---------------------------------------------------------------------------
+// PR details for the PR Reviews window
+// ---------------------------------------------------------------------------
+
+const GH_VIEW_FIELDS: &str = "number,title,body,author,state,isDraft,baseRefName,headRefName,headRefOid,url,\
+labels,reviewDecision,statusCheckRollup,comments,reviews,additions,deletions,changedFiles,createdAt,updatedAt,mergeStateStatus";
+
+const THREADS_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){\
+pullRequest(number:$number){reviewThreads(first:100){nodes{id isResolved isOutdated path line originalLine diffSide \
+startLine comments(first:50){nodes{author{login} body createdAt url}}}}}}}";
+
+/// Diffs bigger than this are not sent to the window (GitHub itself refuses
+/// past 20k lines / 300 files).
+const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
+
+/// Everything the PR pane shows: `gh pr view` fields, review threads, and
+/// (when asked) the unified diff. The three calls run in parallel.
+pub fn details(repo: &str, number: i64, include_diff: bool) -> Result<serde_json::Value, String> {
+    let cfg = load_config();
+    let token = token_for(&cfg, repo);
+    let token = token.as_deref();
+    let n = number.to_string();
+    let (owner, name) = repo.split_once('/').ok_or("bad repo")?;
+    let (view, threads, diff) = std::thread::scope(|s| {
+        let view = s.spawn(|| gh(&["pr", "view", &n, "-R", repo, "--json", GH_VIEW_FIELDS], token));
+        let threads = s.spawn(|| {
+            gh(
+                &[
+                    "api", "graphql",
+                    "-f", &format!("query={}", THREADS_QUERY),
+                    "-f", &format!("owner={}", owner),
+                    "-f", &format!("name={}", name),
+                    "-F", &format!("number={}", number),
+                ],
+                token,
+            )
+        });
+        let diff = include_diff.then(|| s.spawn(|| gh(&["pr", "diff", &n, "-R", repo], token)));
+        (
+            view.join().unwrap_or_else(|_| Err("panicked".into())),
+            threads.join().unwrap_or_else(|_| Err("panicked".into())),
+            diff.map(|h| h.join().unwrap_or_else(|_| Err("panicked".into()))),
+        )
+    });
+    let view: serde_json::Value = serde_json::from_str(&view?).map_err(|e| e.to_string())?;
+    let (threads, threads_error) = match threads {
+        Ok(out) => {
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+            (v.pointer("/data/repository/pullRequest/reviewThreads/nodes").cloned().unwrap_or_default(), None)
+        }
+        Err(e) => (serde_json::json!([]), Some(e)),
+    };
+    let (diff, diff_error) = match diff {
+        None => (None, None),
+        Some(Ok(d)) if d.len() > MAX_DIFF_BYTES => {
+            (None, Some(format!("Diff is {} MB, too big to show here", d.len() / (1024 * 1024))))
+        }
+        Some(Ok(d)) => (Some(d), None),
+        Some(Err(e)) => (None, Some(e)),
+    };
+    Ok(serde_json::json!({
+        "view": view,
+        "threads": threads,
+        "threads_error": threads_error,
+        "diff": diff,
+        "diff_error": diff_error,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// The PR Reviews window
+// ---------------------------------------------------------------------------
+
+pub const PR_WINDOW_LABEL: &str = "pr-reviews";
+
+pub fn set_pr_window_open(open: bool) {
+    let mut state = read_window_state();
+    if state.pr_window_open != open {
+        state.pr_window_open = open;
+        let _ = write_window_state(&state);
+    }
+}
+
+/// Open (or focus) the PR Reviews window where it last sat.
+#[tauri::command]
+pub fn open_pr_window(app: AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window(PR_WINDOW_LABEL) {
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    let saved = read_window_state().pr_window;
+    let title = if cfg!(debug_assertions) { "PR Reviews — Agent Hub (Dev)" } else { "PR Reviews — Agent Hub" };
+    let mut builder = tauri::WebviewWindowBuilder::new(&app, PR_WINDOW_LABEL, tauri::WebviewUrl::App("index.html".into()))
+        .title(title)
+        .min_inner_size(800.0, 480.0);
+    match &saved {
+        Some(p) if p.width.is_some() && p.height.is_some() => {
+            builder = builder.inner_size(p.width.unwrap() as f64, p.height.unwrap() as f64);
+        }
+        _ => builder = builder.inner_size(1500.0, 950.0),
+    }
+    if let Some(PopoutState { x: Some(x), y: Some(y), .. }) = &saved {
+        builder = builder.position(*x as f64, *y as f64);
+    }
+    let window = builder.build().map_err(|e| format!("Failed to open PR window: {}", e))?;
+    let _ = window.set_focus();
+    set_pr_window_open(true);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn save_pr_window_state(x: i32, y: i32, width: u32, height: u32) -> Result<(), String> {
+    let mut state = read_window_state();
+    state.pr_window = Some(PopoutState { session_id: String::new(), x: Some(x), y: Some(y), width: Some(width), height: Some(height) });
+    write_window_state(&state)
+}
+
+#[tauri::command]
+pub fn pr_window_was_open() -> bool {
+    read_window_state().pr_window_open
+}
+
+// ---------------------------------------------------------------------------
 // Tauri commands
 // ---------------------------------------------------------------------------
 
@@ -986,6 +1109,11 @@ pub async fn pr_add(url: String) -> Result<PrReview, String> {
 #[tauri::command]
 pub async fn pr_start(repo: String, number: i64) -> Result<PrReview, String> {
     blocking(move || start(&repo, number)).await?
+}
+
+#[tauri::command]
+pub async fn pr_details(repo: String, number: i64, include_diff: Option<bool>) -> Result<serde_json::Value, String> {
+    blocking(move || details(&repo, number, include_diff.unwrap_or(true))).await?
 }
 
 #[tauri::command]

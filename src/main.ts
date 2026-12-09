@@ -12,7 +12,11 @@ import { getCurrentWindow, LogicalPosition, LogicalSize, type Theme } from "@tau
 // happen once - notifications, persisting lifecycle notices, MCP, pairing.
 const windowLabel = getCurrentWindow().label;
 const popoutSessionId: string | null = windowLabel.startsWith("session-") ? windowLabel.slice("session-".length) : null;
-const isPopout = popoutSessionId !== null;
+// The PR Reviews window (src/pr-window.ts) is a pop-out too: no sidebar, and
+// the main window keeps every once-only side effect. It shows whichever PR
+// session its active tab belongs to.
+const isPrWindow = windowLabel === "pr-reviews";
+const isPopout = popoutSessionId !== null || isPrWindow;
 // Sessions the main window has open in pop-out windows (badge in the list)
 const poppedOutSessions = new Set<string>();
 
@@ -38,6 +42,7 @@ import { check } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Terminal } from "@xterm/xterm";
+import { enterPrWindow } from "./pr-window";
 import { FitAddon } from "@xterm/addon-fit";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { WebLinksAddon } from "@xterm/addon-web-links";
@@ -2540,11 +2545,26 @@ document.addEventListener("DOMContentLoaded", async () => {
   await loadRecentlyClosed();
 
   // Reopen last session's working set (needs the sessions to exist first)
-  if (isPopout) {
+  if (isPrWindow) {
+    await enterPrWindow({
+      adoptSession: (id) => adoptSessionFromDb(id),
+      switchToSession: (id) => switchToSession(id),
+      isProcessing: (id) => !!chatSessions.get(id)?.isProcessing,
+      isRunning: (id) => !!sessions.get(id)?.isRunning,
+      openUrl: (url) => openUrl(url),
+      toast: (text) => showToast(text),
+    });
+  } else if (isPopout) {
     await enterPopoutMode();
   } else {
     await restoreOpenSessions();
     await reopenPopouts();
+    if (await invoke<boolean>("pr_window_was_open").catch(() => false)) {
+      invoke("open_pr_window").catch((err) => console.error("Failed to reopen PR window:", err));
+    }
+    document.getElementById("pr-reviews-btn")?.addEventListener("click", () => {
+      invoke("open_pr_window").catch((err) => showToast(`Couldn't open PR Reviews: ${err}`));
+    });
   }
 
   // Initial render

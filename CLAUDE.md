@@ -133,6 +133,24 @@ pop-out, hides the sidebar and shows just that session.
   Rust; the main window's save never overwrites it) and reopened on launch.
   Closing a pop-out forgets it; quitting keeps it.
 
+## PR Reviews
+
+GitHub PRs in owned repos each get their own chat session; design and status in
+[docs/pr-review-plan.md](docs/pr-review-plan.md). Backend `src-tauri/src/pr_review.rs`,
+window `src/pr-window.ts`, skill `~/.claude/skills/pr-review/SKILL.md`.
+
+- Config is `pr-reviews.json` in the app data dir (owned repos, gh account per
+  owner, clone roots), **not** AppSettings: the settings screen rebuilds
+  AppSettings from its form on save and would wipe unknown fields.
+- A PR session works in a detached worktree at `<clone root>/.pr-reviews/<repo>-<n>`
+  and gets `GH_TOKEN` for the owner's account at spawn time only.
+- The PR Reviews window (label `pr-reviews`, ⌘⇧P or the sidebar "PRs" button)
+  runs this frontend as a pop-out (`isPopout` is true there) and moves `#main`
+  into its layout to show the active tab's session.
+- Every new window label must be listed in `src-tauri/capabilities/default.json`,
+  or the window gets no IPC: `invoke`/`listen` hang and HTTP execute times out.
+- Local API (local token): `GET /api/prs`, `POST /api/prs/sync|add|start|ignore`.
+
 ## Session Subtitles (Haiku)
 
 After each completed turn of a chat session the backend may write a one-line

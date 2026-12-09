@@ -564,6 +564,11 @@ struct WindowState {
     /// window sat. Reopened on launch so a multi-monitor layout survives.
     #[serde(default)]
     popouts: Vec<PopoutState>,
+    /// The PR Reviews window: where it sat, and whether it was open at quit.
+    #[serde(default)]
+    pr_window: Option<PopoutState>,
+    #[serde(default)]
+    pr_window_open: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -3441,7 +3446,10 @@ fn get_window_state_path() -> PathBuf {
 #[tauri::command]
 fn save_window_state(state: WindowState) -> Result<(), String> {
     let mut state = state;
-    state.popouts = read_window_state().popouts;
+    let on_disk = read_window_state();
+    state.popouts = on_disk.popouts;
+    state.pr_window = on_disk.pr_window;
+    state.pr_window_open = on_disk.pr_window_open;
     write_window_state_raw(&state)
 }
 
@@ -3848,7 +3856,7 @@ fn forget_popout(session_id: &str) {
 fn close_all_popouts(app: &AppHandle) {
     EXITING.store(true, std::sync::atomic::Ordering::Relaxed);
     for (label, window) in app.webview_windows() {
-        if label.starts_with(POPOUT_LABEL_PREFIX) {
+        if label.starts_with(POPOUT_LABEL_PREFIX) || label == pr_review::PR_WINDOW_LABEL {
             let _ = window.close();
         }
     }
@@ -4079,12 +4087,15 @@ fn create_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let zoom_out = MenuItem::with_id(app, "zoom_out", "Zoom Out", true, Some("CmdOrCtrl+-"))?;
     let reset_zoom = MenuItem::with_id(app, "reset_zoom", "Reset Zoom", true, Some("CmdOrCtrl+0"))?;
 
+    let pr_reviews = MenuItem::with_id(app, "pr_reviews", "PR Reviews", true, Some("CmdOrCtrl+Shift+P"))?;
+
     let view_menu = Submenu::with_items(
         app,
         "View",
         true,
         &[
             &toggle_sidebar,
+            &pr_reviews,
             &PredefinedMenuItem::separator(app)?,
             &zoom_in,
             &zoom_out,
@@ -6459,6 +6470,11 @@ fn setup_app(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             "toggle_sidebar" => {
                 let _ = emit_menu(app, "toggle_sidebar");
             }
+            "pr_reviews" => {
+                if let Err(e) = pr_review::open_pr_window(app.clone()) {
+                    eprintln!("[pr] {}", e);
+                }
+            }
             "zoom_in" => {
                 let _ = emit_menu(app, "zoom_in");
             }
@@ -6652,7 +6668,11 @@ pub fn run() {
             pr_review::pr_sync,
             pr_review::pr_add,
             pr_review::pr_start,
-            pr_review::pr_set_ignored
+            pr_review::pr_set_ignored,
+            pr_review::pr_details,
+            pr_review::open_pr_window,
+            pr_review::save_pr_window_state,
+            pr_review::pr_window_was_open
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
@@ -6661,6 +6681,10 @@ pub fn run() {
                     // The pop-outs belong to the main window; without this the
                     // app would linger with only a pop-out open.
                     close_all_popouts(window.app_handle());
+                } else if label == pr_review::PR_WINDOW_LABEL {
+                    if !EXITING.load(std::sync::atomic::Ordering::Relaxed) {
+                        pr_review::set_pr_window_open(false);
+                    }
                 } else if let Some(session_id) = label.strip_prefix(POPOUT_LABEL_PREFIX) {
                     if !EXITING.load(std::sync::atomic::Ordering::Relaxed) {
                         forget_popout(session_id);
