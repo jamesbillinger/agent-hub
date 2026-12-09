@@ -48,6 +48,11 @@ reqwest = { version = "0.12", features = ["json"] }
 # Cron expression parsing for scheduled jobs
 cron = "0.12"
 
+# GitHub webhook signatures (X-Hub-Signature-256)
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+
 # PTY support is desktop-only (iOS doesn't allow child process spawning)
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 portable-pty = "0.8"

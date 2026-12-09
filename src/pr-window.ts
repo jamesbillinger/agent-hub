@@ -137,13 +137,20 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
   const main = document.getElementById("main")!;
   const layout = document.createElement("div");
   layout.id = "pr-layout";
+  // Left: the PR list (like the main window's session sidebar). Right: the
+  // active PR's details beside its chat.
   layout.innerHTML = `
-    <div id="pr-topbar">
-      <div id="pr-tabs"></div>
+    <div id="pr-sidebar">
+      <div id="pr-sidebar-header">
+        <h1>PR Reviews</h1>
+        <button id="pr-sync-btn" title="Pull in open PRs from owned repos">Sync</button>
+      </div>
       <div id="pr-tools">
         <input id="pr-add-input" type="text" placeholder="Add PR: link or owner/repo#123" spellcheck="false" />
-        <button id="pr-sync-btn" title="Pull in open PRs from owned repos">Sync</button>
-        <label class="pr-toggle" title="Show ignored PRs"><input type="checkbox" id="pr-show-ignored" /> Ignored</label>
+      </div>
+      <div id="pr-tabs"></div>
+      <div id="pr-sidebar-footer">
+        <label class="pr-toggle" title="Show ignored PRs"><input type="checkbox" id="pr-show-ignored" /> Show ignored</label>
         <button id="pr-chat-toggle" title="Show/hide the chat">Chat</button>
       </div>
     </div>
@@ -250,29 +257,47 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
     idle: "Idle", ignored: "Ignored",
   };
 
+  const SECTIONS: Array<{ title: string; statuses: string[] }> = [
+    { title: "Needs a look", statuses: ["unread"] },
+    { title: "In review", statuses: ["working", "idle"] },
+    { title: "Not started", statuses: ["new"] },
+    { title: "Ignored", statuses: ["ignored"] },
+  ];
+
   function renderTabs() {
-    const list = visiblePrs();
-    // Unread first, then working, then most recently created; stable otherwise
-    const rank = (p: PrReview) => ({ unread: 0, working: 1, idle: 2, new: 3, ignored: 4 } as Record<string, number>)[tabStatus(p)];
-    list.sort((a, b) => rank(a) - rank(b) || b.created_at.localeCompare(a.created_at));
+    const list = visiblePrs().sort((a, b) => b.created_at.localeCompare(a.created_at));
     tabsEl.innerHTML = "";
     if (list.length === 0) {
-      tabsEl.innerHTML = `<span class="pr-muted pr-tabs-empty">No PRs. Sync, or paste a PR link →</span>`;
+      tabsEl.innerHTML = `<p class="pr-muted pr-tabs-empty">No PRs. Press Sync, or paste a PR link above.</p>`;
     }
-    for (const pr of list) {
-      const key = keyOf(pr);
-      const status = tabStatus(pr);
-      const tab = document.createElement("button");
-      tab.className = `pr-tab pr-status-${status}` + (key === activeKey ? " active" : "") + (pr.is_own ? " own" : "");
-      tab.dataset.key = key;
-      tab.title = `${pr.repo}#${pr.number}: ${pr.title}\n${pr.author}${pr.is_own ? " (self-review)" : ""} · ${STATUS_TITLES[status]}`;
-      tab.innerHTML = `<span class="pr-dot"></span><span class="pr-tab-label">${esc(shortRepo(pr.repo))}#${pr.number}</span>`;
-      tab.addEventListener("click", () => void select(key));
-      tab.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-        showTabMenu(pr, e.clientX, e.clientY);
-      });
-      tabsEl.appendChild(tab);
+    for (const section of SECTIONS) {
+      const items = list.filter((p) => section.statuses.includes(tabStatus(p)));
+      if (items.length === 0) continue;
+      const header = document.createElement("div");
+      header.className = "pr-section";
+      header.innerHTML = `<span>${section.title}</span><span class="pr-count">${items.length}</span>`;
+      tabsEl.appendChild(header);
+      for (const pr of items) {
+        const key = keyOf(pr);
+        const status = tabStatus(pr);
+        const tab = document.createElement("div");
+        tab.className = `pr-tab pr-status-${status}` + (key === activeKey ? " active" : "") + (pr.is_own ? " own" : "");
+        tab.dataset.key = key;
+        tab.title = `${pr.repo}#${pr.number}\n${STATUS_TITLES[status]}`;
+        tab.innerHTML = `
+          <span class="pr-dot"></span>
+          <div class="pr-tab-text">
+            <div class="pr-tab-title">${esc(pr.title)}</div>
+            <div class="pr-tab-meta"><span class="pr-tab-label">${esc(shortRepo(pr.repo))}#${pr.number}</span>
+              · ${pr.is_own ? "self-review" : esc(pr.author)}${pr.is_draft ? " · draft" : ""}</div>
+          </div>`;
+        tab.addEventListener("click", () => void select(key));
+        tab.addEventListener("contextmenu", (e) => {
+          e.preventDefault();
+          showTabMenu(pr, e.clientX, e.clientY);
+        });
+        tabsEl.appendChild(tab);
+      }
     }
   }
 
@@ -281,9 +306,9 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
     for (const tab of tabsEl.querySelectorAll<HTMLElement>(".pr-tab")) {
       const pr = prs.find((p) => keyOf(p) === tab.dataset.key);
       if (!pr) continue;
-      const status = tabStatus(pr);
-      if (!tab.classList.contains(`pr-status-${status}`)) {
-        tab.className = tab.className.replace(/pr-status-\w+/, `pr-status-${status}`);
+      if (!tab.classList.contains(`pr-status-${tabStatus(pr)}`)) {
+        renderTabs();
+        return;
       }
     }
   }, 1000);
@@ -400,7 +425,9 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
       return;
     }
     if (token !== renderToken) return;
+    // Keep the reader's place across refreshes (the diff column scrolls on its own)
     const scroll = paneEl.querySelector(".pr-pane-content")?.scrollTop ?? 0;
+    const diffScroll = paneEl.querySelector(".pr-diffs")?.scrollTop ?? 0;
     const v = d.view;
     const decision = v.reviewDecision ? v.reviewDecision.replace(/_/g, " ").toLowerCase() : "";
     const checks = summarizeChecks(v);
@@ -443,6 +470,8 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
     else if (paneTab === "conversation") renderConversation(content, d);
     else await renderFiles(content, d, token);
     content.scrollTop = scroll;
+    const diffsCol = content.querySelector<HTMLElement>(".pr-diffs");
+    if (diffsCol) diffsCol.scrollTop = diffScroll;
   }
 
   function summarizeChecks(v: PrView) {
@@ -532,20 +561,38 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
       byFile.set(t.path, m);
     }
 
+    // File tree like GitHub's: files grouped under their directory
+    const fileRow = (i: number) => {
+      const f = files[i];
+      const adds = f.hunks.reduce((n, h) => n + h.additionLines, 0);
+      const dels = f.hunks.reduce((n, h) => n + h.deletionLines, 0);
+      const threads = [...(byFile.get(f.name)?.values() ?? [])].flat().filter((t) => !t.isResolved).length;
+      const base = f.name.split("/").pop() || f.name;
+      const kind = f.type === "new" ? " added" : f.type === "deleted" ? " deleted" : "";
+      return `<a class="pr-tree-file${kind}" data-file="${i}" href="#" title="${esc(f.name)}">
+        <span class="pr-tree-name">${esc(base)}</span>
+        ${threads ? `<span class="pr-tree-threads" title="${threads} open thread${threads === 1 ? "" : "s"}">💬${threads}</span>` : ""}
+        <span class="pr-add">+${adds}</span><span class="pr-del">−${dels}</span></a>`;
+    };
+    const dirs = new Map<string, number[]>();
+    files.forEach((f, i) => {
+      const dir = f.name.includes("/") ? f.name.slice(0, f.name.lastIndexOf("/")) : "";
+      dirs.set(dir, [...(dirs.get(dir) ?? []), i]);
+    });
+    const tree = [...dirs.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([dir, idx]) =>
+      `${dir ? `<div class="pr-tree-dir" title="${esc(dir)}">${esc(dir)}</div>` : ""}${idx.map(fileRow).join("")}`).join("");
+
+    el.classList.add("pr-files-mode");
     el.innerHTML = `
-      <div class="pr-files-bar">
-        <span class="pr-muted">${files.length} file${files.length === 1 ? "" : "s"}</span>
-        <span class="pr-spacer"></span>
-        <button class="pr-seg${diffStyle === "unified" ? " active" : ""}" data-style="unified">Unified</button>
-        <button class="pr-seg${diffStyle === "split" ? " active" : ""}" data-style="split">Split</button>
+      <div class="pr-files-tree">
+        <div class="pr-files-bar">
+          <span class="pr-muted">${files.length} file${files.length === 1 ? "" : "s"}</span>
+          <span class="pr-spacer"></span>
+          <button class="pr-seg${diffStyle === "unified" ? " active" : ""}" data-style="unified" title="Unified">☰</button>
+          <button class="pr-seg${diffStyle === "split" ? " active" : ""}" data-style="split" title="Split">◫</button>
+        </div>
+        <div class="pr-tree">${tree}</div>
       </div>
-      <ul class="pr-file-list">${files.map((f, i) => {
-        const adds = f.hunks.reduce((n, h) => n + h.additionLines, 0);
-        const dels = f.hunks.reduce((n, h) => n + h.deletionLines, 0);
-        const threads = [...(byFile.get(f.name)?.values() ?? [])].flat().filter((t) => !t.isResolved).length;
-        return `<li><a data-file="${i}" href="#"><span class="pr-mono">${esc(f.name)}</span></a>
-          <span class="pr-add">+${adds}</span><span class="pr-del">−${dels}</span>${threads ? `<span class="pr-pill">💬 ${threads}</span>` : ""}</li>`;
-      }).join("")}</ul>
       <div class="pr-diffs"></div>`;
     for (const b of el.querySelectorAll<HTMLButtonElement>(".pr-seg")) {
       b.addEventListener("click", () => {
@@ -591,7 +638,16 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
       for (const e of entries) {
         if (e.isIntersecting) renderFile(Number((e.target as HTMLElement).dataset.index));
       }
-    }, { root: el, rootMargin: "800px 0px" });
+    }, { root: diffsEl, rootMargin: "800px 0px" });
+    // Highlight, in the tree, the file at the top of the diff column
+    const treeLinks = [...el.querySelectorAll<HTMLAnchorElement>(".pr-tree-file")];
+    const markCurrent = () => {
+      const top = diffsEl.getBoundingClientRect().top + 8;
+      let current = 0;
+      containers.forEach((c, i) => { if (c.getBoundingClientRect().top <= top) current = i; });
+      for (const a of treeLinks) a.classList.toggle("current", Number(a.dataset.file) === current);
+    };
+    diffsEl.addEventListener("scroll", markCurrent, { passive: true });
     files.forEach((f, i) => {
       const c = document.createElement("div");
       c.className = "pr-file";
@@ -603,7 +659,8 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
       containers.push(c);
       io.observe(c);
     });
-    for (const a of el.querySelectorAll<HTMLAnchorElement>(".pr-file-list a")) {
+    markCurrent();
+    for (const a of treeLinks) {
       a.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();

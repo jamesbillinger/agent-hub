@@ -1,6 +1,6 @@
 # PR Reviews in Agent Hub — Plan
 
-Status: 2026-12-09. Step 1 (backend, Sync, skill) built and tested on the dev app; steps 2–4 not started.
+Status: 2026-12-09. Steps 1–4 built and tested on the dev app (webhook tested with locally signed deliveries). Not yet released, and no webhook is registered on GitHub yet.
 
 ## What it does
 
@@ -248,8 +248,12 @@ These are in the skill at `~/.claude/skills/pr-review/SKILL.md`:
 - Sync admits PRs as `new` without starting them (166 open PRs over 35 repos →
   29 admitted). Starting one runs `/pr-review` in a worktree at
   `~/dev/pplsi/.pr-reviews/<repo>-<n>`.
-- Not tested yet: the push path (`on_push`). It runs when Sync sees a tracked
-  PR's head move, and is what the webhook will use.
+- The push path (`on_push`), the webhook (signature, de-duplication, batching,
+  skipping bots and our own posts) and the window were all tested on the dev
+  app on 2026-12-09.
+- The window changed after James's feedback: the PR list moved to a left
+  sidebar (sections: Needs a look / In review / Not started / Ignored), and the
+  Files tab has a GitHub-style file tree beside the diff.
 - Known gap: worktrees have no `node_modules`, so reviews skip typecheck and
   tests. Possible fix: symlink `node_modules` from the main clone, or let the
   skill install them.

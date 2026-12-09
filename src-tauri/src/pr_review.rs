@@ -961,6 +961,220 @@ pub fn set_ignored(repo: &str, number: i64, ignored: bool) -> Result<PrReview, S
 }
 
 // ---------------------------------------------------------------------------
+// GitHub webhook: POST /api/webhook/github
+// ---------------------------------------------------------------------------
+//
+// Public route (GitHub reaches it through agent.billinger.me → haproxy →
+// :3847), so it authenticates every delivery by its HMAC signature and fails
+// closed when no secret is configured. It answers at once and does the work on
+// a blocking thread: GitHub gives up after 10 seconds.
+
+/// Recent delivery ids: GitHub redelivers on timeouts and by hand.
+static SEEN_DELIVERIES: Lazy<Mutex<std::collections::VecDeque<String>>> =
+    Lazy::new(|| Mutex::new(std::collections::VecDeque::new()));
+
+fn verify_signature(secret: &str, body: &[u8], header: &str) -> bool {
+    use hmac::{Hmac, Mac};
+    let Some(hex_sig) = header.strip_prefix("sha256=") else { return false };
+    let Ok(expected) = hex::decode(hex_sig.trim()) else { return false };
+    let Ok(mut mac) = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()) else { return false };
+    mac.update(body);
+    mac.verify_slice(&expected).is_ok()
+}
+
+pub async fn api_webhook_github(headers: axum::http::HeaderMap, body: axum::body::Bytes) -> axum::response::Response {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let cfg = load_config();
+    let Some(secret) = cfg.webhook_secret.clone().filter(|s| !s.is_empty()) else {
+        eprintln!("[pr-webhook] Rejected: no webhook_secret in pr-reviews.json");
+        return (StatusCode::SERVICE_UNAVAILABLE, "webhook secret not configured").into_response();
+    };
+    if !verify_signature(&secret, &body, &header("x-hub-signature-256")) {
+        eprintln!("[pr-webhook] Rejected: bad signature");
+        return (StatusCode::UNAUTHORIZED, "bad signature").into_response();
+    }
+    let event = header("x-github-event");
+    let delivery = header("x-github-delivery");
+    if !delivery.is_empty() {
+        let mut seen = SEEN_DELIVERIES.lock();
+        if seen.contains(&delivery) {
+            return (StatusCode::OK, "duplicate").into_response();
+        }
+        seen.push_back(delivery.clone());
+        if seen.len() > 1000 {
+            seen.pop_front();
+        }
+    }
+    if event == "ping" {
+        return (StatusCode::OK, "pong").into_response();
+    }
+    let payload: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("bad json: {}", e)).into_response(),
+    };
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = handle_event(&event, &payload) {
+            eprintln!("[pr-webhook] {} {}: {}", event, delivery, e);
+        }
+    });
+    (StatusCode::ACCEPTED, "queued").into_response()
+}
+
+/// A webhook `pull_request` object in the shape `gh` reports.
+fn gh_pr_from_webhook(pr: &serde_json::Value) -> Option<GhPr> {
+    let s = |p: &str| pr.pointer(p).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    Some(GhPr {
+        number: pr.get("number")?.as_i64()?,
+        title: s("/title"),
+        url: s("/html_url"),
+        author: GhAuthor { login: s("/user/login") },
+        is_draft: pr.get("draft").and_then(|v| v.as_bool()).unwrap_or(false),
+        head_ref_oid: s("/head/sha"),
+        head_ref_name: s("/head/ref"),
+        base_ref_name: s("/base/ref"),
+        state: if pr.get("merged").and_then(|v| v.as_bool()).unwrap_or(false) { "MERGED".into() } else { s("/state").to_uppercase() },
+    })
+}
+
+/// Comments and reviews by us (the session itself, or James acting on
+/// GitHub) and by bots aren't news to the session.
+fn skip_actor(cfg: &PrReviewConfig, repo: &str, user: &serde_json::Value) -> bool {
+    let login = user.get("login").and_then(|v| v.as_str()).unwrap_or("");
+    let is_bot = user.get("type").and_then(|v| v.as_str()) == Some("Bot");
+    is_bot || is_own_login(cfg, repo, login)
+        || cfg.ignored_authors.iter().any(|a| normalize_login(a) == normalize_login(login))
+}
+
+fn handle_event(event: &str, payload: &serde_json::Value) -> Result<(), String> {
+    let cfg = load_config();
+    let repo = payload.pointer("/repository/full_name").and_then(|v| v.as_str()).ok_or("no repository")?.to_string();
+    let action = payload.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let str_at = |v: &serde_json::Value, p: &str| v.pointer(p).and_then(|x| x.as_str()).unwrap_or("").to_string();
+
+    match event {
+        "pull_request" => {
+            let gh = gh_pr_from_webhook(payload.get("pull_request").ok_or("no pull_request")?).ok_or("bad pull_request")?;
+            println!("[pr-webhook] {}#{} {}", repo, gh.number, action);
+            if action == "closed" {
+                if let Some(pr) = db_get(&repo, gh.number).filter(|p| p.state == "new" || p.state == "active") {
+                    teardown(&cfg, pr, "closed")?;
+                }
+                return Ok(());
+            }
+            if gh.state != "OPEN" {
+                return Ok(());
+            }
+            // Opened / ready / reopened admit (and start) an eligible PR;
+            // synchronize moves the worktree and tells the session; the rest
+            // refresh title and draft state.
+            upsert_open_pr(&cfg, &repo, &gh, false, true)?;
+            Ok(())
+        }
+        "pull_request_review" if action == "submitted" => {
+            let number = payload.pointer("/pull_request/number").and_then(|v| v.as_i64()).ok_or("no number")?;
+            let review = payload.get("review").ok_or("no review")?;
+            if skip_actor(&cfg, &repo, review.get("user").unwrap_or(&serde_json::Value::Null)) {
+                return Ok(());
+            }
+            let state = str_at(review, "/state").replace('_', " ");
+            let body = str_at(review, "/body");
+            queue_event(&repo, number, format!(
+                "{} submitted a review: {}{}\n{}",
+                str_at(review, "/user/login"),
+                state,
+                if body.trim().is_empty() { String::new() } else { format!("\n{}", body.trim()) },
+                str_at(review, "/html_url"),
+            ));
+            Ok(())
+        }
+        "pull_request_review_comment" if action == "created" => {
+            let number = payload.pointer("/pull_request/number").and_then(|v| v.as_i64()).ok_or("no number")?;
+            let c = payload.get("comment").ok_or("no comment")?;
+            if skip_actor(&cfg, &repo, c.get("user").unwrap_or(&serde_json::Value::Null)) {
+                return Ok(());
+            }
+            let line = c.get("line").and_then(|v| v.as_i64()).or_else(|| c.get("original_line").and_then(|v| v.as_i64()));
+            let reply = c.get("in_reply_to_id").and_then(|v| v.as_i64()).map(|id| format!(" (reply in thread of comment {})", id)).unwrap_or_default();
+            queue_event(&repo, number, format!(
+                "{} commented on {}{}{}:\n{}\n{} (comment id {})",
+                str_at(c, "/user/login"),
+                str_at(c, "/path"),
+                line.map(|l| format!(":{}", l)).unwrap_or_default(),
+                reply,
+                str_at(c, "/body").trim(),
+                str_at(c, "/html_url"),
+                c.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+            ));
+            Ok(())
+        }
+        "issue_comment" if action == "created" => {
+            // Issue comments fire for issues too; only PRs carry `issue.pull_request`
+            if payload.pointer("/issue/pull_request").is_none() {
+                return Ok(());
+            }
+            let number = payload.pointer("/issue/number").and_then(|v| v.as_i64()).ok_or("no number")?;
+            let c = payload.get("comment").ok_or("no comment")?;
+            if skip_actor(&cfg, &repo, c.get("user").unwrap_or(&serde_json::Value::Null)) {
+                return Ok(());
+            }
+            queue_event(&repo, number, format!(
+                "{} commented on the PR:\n{}\n{}",
+                str_at(c, "/user/login"),
+                str_at(c, "/body").trim(),
+                str_at(c, "/html_url"),
+            ));
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Seconds to collect events for one PR before telling its session: a review
+/// with ten inline comments arrives as eleven deliveries and should be one message.
+const EVENT_BATCH_SECS: u64 = 20;
+
+static PENDING_EVENTS: Lazy<Mutex<HashMap<String, Vec<String>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn queue_event(repo: &str, number: i64, text: String) {
+    let Some(pr) = db_get(repo, number).filter(|p| p.state == "active" && p.session_id.is_some()) else {
+        return; // not reviewing this PR (yet): nothing to tell
+    };
+    let key = format!("{}#{}", pr.repo, pr.number);
+    let first = {
+        let mut pending = PENDING_EVENTS.lock();
+        let entry = pending.entry(key.clone()).or_default();
+        entry.push(text);
+        entry.len() == 1
+    };
+    if !first {
+        return;
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(EVENT_BATCH_SECS));
+        let events = PENDING_EVENTS.lock().remove(&key).unwrap_or_default();
+        if let Err(e) = deliver_events(&pr.repo, pr.number, &events) {
+            eprintln!("[pr-webhook] delivering to {}: {}", key, e);
+        }
+    });
+}
+
+fn deliver_events(repo: &str, number: i64, events: &[String]) -> Result<(), String> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let cfg = load_config();
+    // Re-read: the PR may have closed or been ignored while we waited
+    let pr = db_get(repo, number).filter(|p| p.state == "active").ok_or("no longer active")?;
+    let session_id = pr.session_id.clone().ok_or("no session")?;
+    let wt = PathBuf::from(pr.worktree_path.clone().ok_or("no worktree")?);
+    ensure_running(&cfg, &pr, &session_id, &wt)?;
+    let body = events.iter().map(|e| format!("- {}", e.replace('\n', "\n  "))).collect::<Vec<_>>().join("\n");
+    send_to_session(&session_id, &format!("[PR event] Activity on {}#{}:\n{}", pr.repo, pr.number, body))?;
+    notify_changed();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // PR details for the PR Reviews window
 // ---------------------------------------------------------------------------
 
@@ -1196,6 +1410,16 @@ mod tests {
         assert_eq!(parse_pr_ref("github.com/o/r/pull/3"), Some(("o/r".into(), 3)));
         assert_eq!(parse_pr_ref("not a pr"), None);
         assert_eq!(parse_pr_ref("o/r/x#1"), None);
+    }
+
+    #[test]
+    fn verifies_github_signatures() {
+        // Example from GitHub's "Validating webhook deliveries" docs
+        let sig = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+        assert!(verify_signature("It's a Secret to Everybody", b"Hello, World!", sig));
+        assert!(!verify_signature("wrong", b"Hello, World!", sig));
+        assert!(!verify_signature("It's a Secret to Everybody", b"Hello, World?", sig));
+        assert!(!verify_signature("It's a Secret to Everybody", b"Hello, World!", "sha1=abc"));
     }
 
     #[test]

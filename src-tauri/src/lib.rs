@@ -6239,6 +6239,8 @@ fn start_web_server() {
                 .route("/api/auth/pin-login", axum::routing::post(api_pin_login))
                 // Authenticates with its own shared secret (X-Webhook-Secret)
                 .route("/api/webhook/teams", axum::routing::post(api_webhook_teams))
+                // Authenticates with the X-Hub-Signature-256 HMAC (pr-reviews.json secret)
+                .route("/api/webhook/github", axum::routing::post(pr_review::api_webhook_github))
                 // Authenticates in-band: the client's first frame must be `auth`
                 .route("/api/ws/mobile", get(ws_mobile_handler));
 
