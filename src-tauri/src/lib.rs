@@ -46,6 +46,10 @@ mod mcp;
 // Full-content search index (wraps Claude's on-disk JSONL files).
 mod search;
 
+// GitHub PR reviews: one session per pull request (docs/pr-review-plan.md)
+#[cfg(not(target_os = "ios"))]
+mod pr_review;
+
 // Flag to track if MCP mode is enabled
 #[cfg(not(target_os = "ios"))]
 static MCP_MODE: Lazy<std::sync::atomic::AtomicBool> =
@@ -672,9 +676,21 @@ fn self_launched_claude_command() -> String {
     let model = settings
         .webhook_model
         .filter(|m| !m.trim().is_empty())
-        .or(settings.default_model)
-        .filter(|m| !m.trim().is_empty() && !m.trim().eq_ignore_ascii_case("default"));
+        .or(settings.default_model);
+    claude_json_command(model)
+}
+
+/// Launch command on the app's default model, ignoring `webhook_model`: for
+/// sessions the app starts but the user works in like any other (PR reviews).
+#[cfg(not(target_os = "ios"))]
+fn default_model_claude_command() -> String {
+    claude_json_command(load_app_settings().unwrap_or_default().default_model)
+}
+
+#[cfg(not(target_os = "ios"))]
+fn claude_json_command(model: Option<String>) -> String {
     let model_flag = model
+        .filter(|m| !m.trim().is_empty() && !m.trim().eq_ignore_ascii_case("default"))
         .map(|m| format!("--model '{}' ", m.trim()))
         .unwrap_or_default();
     format!(
@@ -1101,6 +1117,9 @@ fn run_db_migrations() {
     // Search: schema-versioned migrations for message_index + session_files +
     // FTS. Drops/recreates if SCHEMA_VERSION has changed.
     search::run_search_migrations(&conn);
+
+    #[cfg(not(target_os = "ios"))]
+    pr_review::run_migrations(&conn);
 }
 
 // Load paired devices from database into memory
@@ -6221,6 +6240,12 @@ fn start_web_server() {
                 // boundary, so a webhook session can post into a Teams thread
                 // without ever being handed that credential.
                 .route("/api/teams/reply", axum::routing::post(api_teams_reply))
+                // PR reviews: list, sync from GitHub, add by link, start, ignore
+                .route("/api/prs", get(pr_review::api_list))
+                .route("/api/prs/sync", axum::routing::post(pr_review::api_sync))
+                .route("/api/prs/add", axum::routing::post(pr_review::api_add))
+                .route("/api/prs/start", axum::routing::post(pr_review::api_start))
+                .route("/api/prs/ignore", axum::routing::post(pr_review::api_ignore))
                 .layer(axum::middleware::from_fn(require_local_token));
 
             // Everything else. The auth layer applies to the whole sub-router,
@@ -6622,7 +6647,12 @@ pub fn run() {
             fetch_claude_usage_limits,
             open_session_window,
             save_popout_state,
-            list_popouts
+            list_popouts,
+            pr_review::pr_list,
+            pr_review::pr_sync,
+            pr_review::pr_add,
+            pr_review::pr_start,
+            pr_review::pr_set_ignored
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {

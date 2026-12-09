@@ -632,6 +632,8 @@ interface RecentlyClosedSession {
 // State
 const sessions: Map<string, Session> = new Map();
 const folders: Map<string, Folder> = new Map();
+// Dev builds: let test tooling (HTTP execute, MCP) inspect app state
+if ((import.meta as any).env?.DEV) (window as any).__hub = { sessions, folders };
 const chatSessions: Map<string, ChatSession> = new Map();
 let activeSessionId: string | null = null;
 let searchQuery = "";
@@ -2068,39 +2070,35 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
+  // A PR review session was started by the backend (Sync, webhook, Add PR).
+  // Like remote-session-started, but it must not steal the main view.
+  await listen<string>("pr-session-started", async (event) => {
+    // Usually lands while remote-session-created is still loading the row
+    const session = await adoptSessionFromDb(event.payload);
+    if (!session) return;
+    session.isRunning = true;
+    session.hasBeenStarted = true;
+    if (!chatSessions.has(session.id)) await initializeChatView(session);
+    renderSessionList();
+  });
+
+  // The PR was merged, closed or ignored: close its session the normal way
+  // (recently-closed entry, process stop, UI teardown). Main window only.
+  await listen<{ session_id: string }>("pr-session-close", async (event) => {
+    if (isPopout) return;
+    if (sessions.has(event.payload.session_id)) await closeSession(event.payload.session_id);
+  });
+
   // Listen for remote session creation (from mobile web)
-  await listen<{ session: { id: string; name: string; agent_type: string; working_dir: string } }>("remote-session-created", async (event) => {
-    const { session: remoteSession } = event.payload;
+  await listen<{ session: { id: string; name: string; agent_type: string; working_dir: string }; quiet?: boolean }>("remote-session-created", async (event) => {
+    const { session: remoteSession, quiet } = event.payload;
 
     // Only add the new session if it doesn't already exist (to avoid overwriting terminal instances)
-    if (!sessions.has(remoteSession.id)) {
-      // Load sessions from database, but only add the new one to avoid overwriting existing sessions
-      const savedSessions: SessionData[] = await invoke("load_sessions");
-      const newSessionData = savedSessions.find(s => s.id === remoteSession.id);
-      if (newSessionData) {
-        const minSortOrder = Math.min(0, ...Array.from(sessions.values()).map(s => s.sortOrder));
-        const claudeSessionId = newSessionData.agent_type === "claude" ? (newSessionData.claude_session_id || crypto.randomUUID()) : undefined;
-        const session: Session = {
-          id: newSessionData.id,
-          name: newSessionData.name,
-          agentType: newSessionData.agent_type as Session["agentType"],
-          command: newSessionData.command,
-          workingDir: newSessionData.working_dir,
-          createdAt: new Date(newSessionData.created_at),
-          isRunning: false,
-          claudeSessionId,
-          hasBeenStarted: false,
-          sortOrder: newSessionData.sort_order || minSortOrder - 1,
-          envVars: newSessionData.env_vars || undefined,
-          aiTitle: newSessionData.ai_title || undefined,
-        };
-        sessions.set(session.id, session);
-      }
-    }
+    await adoptSessionFromDb(remoteSession.id);
     renderSessionList();
 
-    // Send notification
-    if (appSettings.notifications_enabled) {
+    // Send notification (not for sessions the app starts on its own, e.g. PR reviews)
+    if (!quiet && appSettings.notifications_enabled) {
       try {
         const win = getCurrentWindow();
         const isFocused = await win.isFocused();
@@ -2603,6 +2601,46 @@ async function loadSavedSessions() {
   } catch (err) {
     console.error("Failed to load sessions:", err);
   }
+}
+
+// Sessions the backend created (mobile, Teams webhook, PR reviews) reach the
+// frontend as events. Load such a session's row into the map once; concurrent
+// callers (the "created" and "started" events arrive back to back) share the load.
+const adoptingSessions = new Map<string, Promise<Session | undefined>>();
+function adoptSessionFromDb(sessionId: string): Promise<Session | undefined> {
+  const existing = sessions.get(sessionId);
+  if (existing) return Promise.resolve(existing);
+  const pending = adoptingSessions.get(sessionId);
+  if (pending) return pending;
+  const load = (async () => {
+    const savedSessions: SessionData[] = await invoke("load_sessions");
+    const data = savedSessions.find(s => s.id === sessionId);
+    if (!data) return undefined;
+    if (sessions.has(sessionId)) return sessions.get(sessionId);
+    const minSortOrder = Math.min(0, ...Array.from(sessions.values()).map(s => s.sortOrder));
+    const claudeSessionId = data.agent_type === "claude" ? (data.claude_session_id || crypto.randomUUID()) : undefined;
+    const session: Session = {
+      id: data.id,
+      name: data.name,
+      agentType: data.agent_type as Session["agentType"],
+      command: data.command,
+      workingDir: data.working_dir,
+      createdAt: new Date(data.created_at),
+      isRunning: false,
+      claudeSessionId,
+      hasBeenStarted: false,
+      sortOrder: data.sort_order || minSortOrder - 1,
+      envVars: data.env_vars || undefined,
+      aiTitle: data.ai_title || undefined,
+      folderId: data.folder_id || undefined,
+    };
+    // A backend-made session may sit in a folder the backend just created
+    if (session.folderId && !folders.has(session.folderId)) await loadFolders();
+    sessions.set(session.id, session);
+    return session;
+  })().finally(() => adoptingSessions.delete(sessionId));
+  adoptingSessions.set(sessionId, load);
+  return load;
 }
 
 async function loadFolders() {
