@@ -1,6 +1,6 @@
 # PR Reviews in Agent Hub — Plan
 
-Status: 2026-12-09. Steps 1–4 built and tested on the dev app (webhook tested with locally signed deliveries). Not yet released, and no webhook is registered on GitHub yet.
+Status: 2026-12-10. Released in 0.1.141. Webhook registered on `solutions-associatesupport-web` only (hook 723249152; GitHub's ping returned 200 through agent.billinger.me). The other 34 owned repos are next, once a real PR has come through. Prod synced: 31 open PRs added as not started.
 
 ## What it does
 
