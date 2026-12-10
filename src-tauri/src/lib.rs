@@ -6259,6 +6259,7 @@ fn start_web_server() {
                 .route("/api/prs/add", axum::routing::post(pr_review::api_add))
                 .route("/api/prs/start", axum::routing::post(pr_review::api_start))
                 .route("/api/prs/ignore", axum::routing::post(pr_review::api_ignore))
+                .route("/api/prs/watch-check", axum::routing::post(pr_review::api_watch_check))
                 .layer(axum::middleware::from_fn(require_local_token));
 
             // Everything else. The auth layer applies to the whole sub-router,
@@ -6531,6 +6532,9 @@ fn setup_app(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // Start cron scheduler for scheduled jobs
     start_scheduler();
 
+    // Poll GitHub for James's own PRs in repos without our webhook
+    pr_review::start_watcher();
+
     // Clean up orphaned processes from previous app instance
     // We can't reattach to them (no stdin/stdout handles), so kill them
     std::thread::spawn(|| {
@@ -6671,6 +6675,9 @@ pub fn run() {
             pr_review::pr_add,
             pr_review::pr_start,
             pr_review::pr_set_ignored,
+            pr_review::pr_watch_poke,
+            pr_review::pr_watch_get,
+            pr_review::pr_watch_set,
             pr_review::pr_details,
             pr_review::open_pr_window,
             pr_review::save_pr_window_state,

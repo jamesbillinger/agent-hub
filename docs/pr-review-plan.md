@@ -204,6 +204,40 @@ Rules (to be filled in from James's existing review guidelines; see open questio
   following the global CLAUDE.md rule. When a turn ends on a question, the tab
   shows *needs you*.
 
+## Watching James's PRs in other repos (2026-12-10)
+
+James babysits his own PRs in repos other teams own. Those repos have no
+webhook (that needs admin on each), so the app polls:
+
+- **Search** (GraphQL `is:pr is:open author:@me draft:false archived:false`,
+  one query per configured gh account): adds his non-draft PRs outside the
+  owned repos as `watched` rows, refreshes their review decision and checks,
+  and closes the ones merged, closed or turned back to draft (confirmed with
+  `gh pr view` first). Checks turning red queue an event. Runs every
+  `search_minutes`, on Sync, and when the PR window gains focus.
+- **Notifications** (`GET /notifications?all=true&participating=true&since=`):
+  one call covers every repo. A notification on a watched PR queues a
+  `[PR event]` (the latest comment's text when GitHub names one, else a
+  pointer to go look). `all=true` matters: without it, anything James already
+  read on GitHub would be skipped. Runs every `active_minutes` in working
+  hours, `idle_minutes` otherwise, and on focus or wake (wall-clock jump).
+- A watched PR has a tab from the start ("Mine elsewhere", sorted failing /
+  changes requested / approved / waiting) but **no session until something
+  happens**. The first event starts the session in mode `watching`, with the
+  event in the opening message. The skill's `watching` mode summarizes,
+  drafts replies or fixes, and posts or pushes nothing without James's OK.
+- Settings → PR Reviews holds the intervals and working hours. They live in
+  `pr-reviews.json` under `watch`, read and written by `pr_watch_get` /
+  `pr_watch_set`, not AppSettings. Off by default in dev builds, so dev and
+  prod don't both start sessions for the same notification.
+- `POST /api/prs/watch-check` (local token) runs both checks now;
+  `{"since_minutes": N}` replays that much notification history.
+
+Tested on dev: the search admitted 27 PRs in about 1 second. A 17-day replay
+started sessions for the only two with activity. payments-ibm-i-service#120
+found a merge conflict with main and proposed a fix without pushing it.
+provision#591 saw the approval and checked whether it still merges cleanly.
+
 ## Rollout of the webhook
 
 `scripts/github-webhooks.sh` adds or updates the hook on each owned repo:

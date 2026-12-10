@@ -74,6 +74,43 @@ pub struct PrReviewConfig {
     /// Shared secret for the GitHub webhook (X-Hub-Signature-256). Unset means
     /// the webhook rejects everything.
     pub webhook_secret: Option<String>,
+    /// Watching James's own PRs in repos that aren't owned (no webhook there).
+    pub watch: WatchConfig,
+}
+
+/// How often to poll GitHub for James's PRs outside the owned repos. Two
+/// checks: his notifications (cheap, catches comments and reviews) and a
+/// search for his open PRs (finds new ones, notices merged/closed ones).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatchConfig {
+    pub enabled: bool,
+    /// Notification check interval during working hours, in minutes.
+    pub active_minutes: u64,
+    /// Notification check interval outside working hours, in minutes.
+    pub idle_minutes: u64,
+    /// Search for opened/merged/closed PRs, in minutes.
+    pub search_minutes: u64,
+    /// Working hours, local time: [start, end).
+    pub active_start_hour: u32,
+    pub active_end_hour: u32,
+    pub weekdays_only: bool,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self {
+            // Off in dev builds: dev and prod would both start sessions for
+            // the same notifications
+            enabled: !cfg!(debug_assertions),
+            active_minutes: 2,
+            idle_minutes: 15,
+            search_minutes: 15,
+            active_start_hour: 7,
+            active_end_hour: 19,
+            weekdays_only: true,
+        }
+    }
 }
 
 impl Default for PrReviewConfig {
@@ -85,6 +122,7 @@ impl Default for PrReviewConfig {
             clone_roots: HashMap::from([("legalshield".to_string(), "~/dev/pplsi".to_string())]),
             default_clone_root: "~/dev".to_string(),
             webhook_secret: None,
+            watch: WatchConfig::default(),
         }
     }
 }
@@ -112,6 +150,11 @@ pub fn load_config() -> PrReviewConfig {
     }
 }
 
+fn save_config(cfg: &PrReviewConfig) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    std::fs::write(config_path(), json).map_err(|e| e.to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Data
 // ---------------------------------------------------------------------------
@@ -137,6 +180,13 @@ pub struct PrReview {
     pub added_manually: bool,
     pub created_at: String,
     pub updated_at: String,
+    /// James's own PR in a repo that isn't owned: listed and watched, and a
+    /// session starts only when something happens on it.
+    pub watched: bool,
+    /// GitHub's reviewDecision (APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED).
+    pub review_decision: Option<String>,
+    /// Rollup of the head commit's checks (SUCCESS, FAILURE, PENDING, ...).
+    pub checks_state: Option<String>,
 }
 
 pub fn run_migrations(conn: &Connection) {
@@ -164,10 +214,19 @@ pub fn run_migrations(conn: &Connection) {
         [],
     )
     .expect("Failed to create pr_reviews table");
+    // Added for watched PRs; errors mean the column exists already
+    for sql in [
+        "ALTER TABLE pr_reviews ADD COLUMN watched INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE pr_reviews ADD COLUMN review_decision TEXT",
+        "ALTER TABLE pr_reviews ADD COLUMN checks_state TEXT",
+    ] {
+        let _ = conn.execute(sql, []);
+    }
 }
 
 const PR_COLUMNS: &str = "repo, number, title, url, author, is_own, is_draft, head_sha, head_ref, base_ref, \
-    last_reviewed_sha, session_id, worktree_path, state, added_manually, created_at, updated_at";
+    last_reviewed_sha, session_id, worktree_path, state, added_manually, created_at, updated_at, \
+    watched, review_decision, checks_state";
 
 fn row_to_pr(r: &rusqlite::Row) -> rusqlite::Result<PrReview> {
     Ok(PrReview {
@@ -188,6 +247,9 @@ fn row_to_pr(r: &rusqlite::Row) -> rusqlite::Result<PrReview> {
         added_manually: r.get::<_, i32>(14)? != 0,
         created_at: r.get(15)?,
         updated_at: r.get(16)?,
+        watched: r.get::<_, i32>(17)? != 0,
+        review_decision: r.get(18)?,
+        checks_state: r.get(19)?,
     })
 }
 
@@ -230,13 +292,15 @@ fn db_save(pr: &mut PrReview) -> Result<(), String> {
     let conn = DB_CONNECTION.lock();
     conn.execute(
         &format!(
-            "INSERT INTO pr_reviews ({}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+            "INSERT INTO pr_reviews ({}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
              ON CONFLICT(repo, number) DO UPDATE SET
                title=excluded.title, url=excluded.url, author=excluded.author, is_own=excluded.is_own,
                is_draft=excluded.is_draft, head_sha=excluded.head_sha, head_ref=excluded.head_ref,
                base_ref=excluded.base_ref, last_reviewed_sha=excluded.last_reviewed_sha,
                session_id=excluded.session_id, worktree_path=excluded.worktree_path, state=excluded.state,
-               added_manually=excluded.added_manually, updated_at=excluded.updated_at",
+               added_manually=excluded.added_manually, updated_at=excluded.updated_at,
+               watched=excluded.watched, review_decision=excluded.review_decision,
+               checks_state=excluded.checks_state",
             PR_COLUMNS
         ),
         params![
@@ -257,6 +321,9 @@ fn db_save(pr: &mut PrReview) -> Result<(), String> {
             pr.added_manually as i32,
             pr.created_at,
             pr.updated_at,
+            pr.watched as i32,
+            pr.review_decision,
+            pr.checks_state,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -637,7 +704,13 @@ fn context_block(cfg: &PrReviewConfig, pr: &PrReview, worktree: &Path) -> String
         num = pr.number,
         title = pr.title,
         author = pr.author,
-        mode = if pr.is_own { "self-review (James's own PR)" } else { "review" },
+        mode = if pr.watched {
+            "watching (James's own PR in a repo he doesn't own: he's waiting on its reviewers)"
+        } else if pr.is_own {
+            "self-review (James's own PR)"
+        } else {
+            "review"
+        },
         draft = if pr.is_draft { "yes" } else { "no" },
         base = pr.base_ref,
         head_ref = pr.head_ref,
@@ -665,7 +738,13 @@ impl Drop for InFlight {
 
 /// Worktree + session + `/pr-review`. Safe to call again on an active PR: it
 /// reuses what exists and only sends the opening message for a new session.
-fn start_review(cfg: &PrReviewConfig, mut pr: PrReview) -> Result<PrReview, String> {
+fn start_review(cfg: &PrReviewConfig, pr: PrReview) -> Result<PrReview, String> {
+    start_review_with(cfg, pr, None)
+}
+
+/// `start_review`, with `extra` appended to the opening message (a watched PR
+/// starts its session because of an event, and that event is the news).
+fn start_review_with(cfg: &PrReviewConfig, mut pr: PrReview, extra: Option<&str>) -> Result<PrReview, String> {
     let _guard = InFlight::take(&pr.repo, pr.number).ok_or("already being set up")?;
     let wt = ensure_worktree(cfg, &pr.repo, pr.number, &pr.head_sha)?;
     let (session_id, created) = ensure_session(&pr, &wt)?;
@@ -678,9 +757,16 @@ fn start_review(cfg: &PrReviewConfig, mut pr: PrReview) -> Result<PrReview, Stri
     let was_running = is_running(&session_id);
     ensure_running(cfg, &pr, &session_id, &wt)?;
     if created || pr.last_reviewed_sha.is_none() {
-        send_to_session(&session_id, &format!("/pr-review\n\n{}", context_block(cfg, &pr, &wt)))?;
+        let mut msg = format!("/pr-review\n\n{}", context_block(cfg, &pr, &wt));
+        if let Some(extra) = extra {
+            msg.push_str("\n\n");
+            msg.push_str(extra);
+        }
+        send_to_session(&session_id, &msg)?;
         pr.last_reviewed_sha = Some(pr.head_sha.clone());
         db_save(&mut pr)?;
+    } else if let Some(extra) = extra {
+        send_to_session(&session_id, extra)?;
     } else if !was_running {
         // Resumed an existing conversation (e.g. after a restart): no new message
         println!("[pr] resumed session for {}#{}", pr.repo, pr.number);
@@ -781,6 +867,9 @@ fn record_from(cfg: &PrReviewConfig, repo: &str, gh: &GhPr, existing: Option<PrR
         added_manually: false,
         created_at: now,
         updated_at: String::new(),
+        watched: false,
+        review_decision: None,
+        checks_state: None,
     });
     pr.title = gh.title.clone();
     pr.url = gh.url.clone();
@@ -888,7 +977,7 @@ pub fn sync(start: bool) -> SyncReport {
     }
 
     // Anything we track that is no longer open has been merged or closed
-    for pr in db_list(false).into_iter().filter(|p| p.state == "new" || p.state == "active") {
+    for pr in db_list(false).into_iter().filter(|p| (p.state == "new" || p.state == "active") && !p.watched) {
         let key = (pr.repo.to_lowercase(), pr.number);
         let still_open = if listed_repos.contains(&key.0) {
             open.contains(&key)
@@ -914,6 +1003,16 @@ pub fn sync(start: bool) -> SyncReport {
                 Ok(_) => report.closed.push(label),
                 Err(e) => report.errors.push(format!("{}: {}", label, e)),
             }
+        }
+    }
+    if cfg.watch.enabled {
+        match watch_search(&cfg) {
+            Ok(w) => {
+                report.admitted.extend(w.added);
+                report.closed.extend(w.closed);
+                report.errors.extend(w.errors);
+            }
+            Err(e) => report.errors.push(format!("watch: {}", e)),
         }
     }
     notify_changed();
@@ -1136,7 +1235,9 @@ const EVENT_BATCH_SECS: u64 = 20;
 static PENDING_EVENTS: Lazy<Mutex<HashMap<String, Vec<String>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 fn queue_event(repo: &str, number: i64, text: String) {
-    let Some(pr) = db_get(repo, number).filter(|p| p.state == "active" && p.session_id.is_some()) else {
+    let Some(pr) = db_get(repo, number).filter(|p| {
+        (p.state == "active" && p.session_id.is_some()) || (p.watched && p.state == "new")
+    }) else {
         return; // not reviewing this PR (yet): nothing to tell
     };
     let key = format!("{}#{}", pr.repo, pr.number);
@@ -1163,15 +1264,395 @@ fn deliver_events(repo: &str, number: i64, events: &[String]) -> Result<(), Stri
         return Ok(());
     }
     let cfg = load_config();
-    // Re-read: the PR may have closed or been ignored while we waited
-    let pr = db_get(repo, number).filter(|p| p.state == "active").ok_or("no longer active")?;
-    let session_id = pr.session_id.clone().ok_or("no session")?;
-    let wt = PathBuf::from(pr.worktree_path.clone().ok_or("no worktree")?);
-    ensure_running(&cfg, &pr, &session_id, &wt)?;
     let body = events.iter().map(|e| format!("- {}", e.replace('\n', "\n  "))).collect::<Vec<_>>().join("\n");
-    send_to_session(&session_id, &format!("[PR event] Activity on {}#{}:\n{}", pr.repo, pr.number, body))?;
+    let text = format!("[PR event] Activity on {}#{}:\n{}", repo, number, body);
+    // Re-read: the PR may have closed or been ignored while we waited
+    let pr = db_get(repo, number).ok_or("no longer tracked")?;
+    if pr.watched && pr.state == "new" {
+        // A watched PR gets its session when something first happens on it
+        start_review_with(&cfg, pr, Some(&text))?;
+        return Ok(());
+    }
+    if pr.state != "active" {
+        return Err("no longer active".into());
+    }
+    let session_id = pr.session_id.clone().ok_or("no session")?;
+    let mut wt = PathBuf::from(pr.worktree_path.clone().ok_or("no worktree")?);
+    if pr.watched {
+        // James pushes to his own PRs without the session being told; catch
+        // the worktree up before it looks
+        wt = ensure_worktree(&cfg, &pr.repo, pr.number, &pr.head_sha)?;
+    }
+    ensure_running(&cfg, &pr, &session_id, &wt)?;
+    send_to_session(&session_id, &text)?;
     notify_changed();
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Watching James's own PRs in repos that aren't owned
+// ---------------------------------------------------------------------------
+//
+// No webhook there (that needs admin on each repo), so this polls: a GitHub
+// search for his open PRs finds new ones and notices merged/closed ones, and
+// his notifications (one call across every repo) say when someone comments
+// or reviews. A watched PR has a tab from the start, but its session only
+// starts when something happens on it.
+
+#[derive(Debug, Default, Serialize)]
+pub struct WatchReport {
+    pub added: Vec<String>,
+    pub closed: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct WatchStatus {
+    pub last_notifications_check: Option<String>,
+    pub last_search: Option<String>,
+    pub watching: usize,
+    pub last_error: Option<String>,
+}
+
+struct WatchState {
+    last_check: Option<std::time::SystemTime>,
+    last_search: Option<std::time::SystemTime>,
+    /// Notifications are fetched as "updated since" this, with some overlap.
+    since: chrono::DateTime<chrono::Utc>,
+    /// Notification thread id → its updated_at when last handled.
+    seen: HashMap<String, String>,
+    status: WatchStatus,
+}
+
+static WATCH: Lazy<Mutex<WatchState>> = Lazy::new(|| {
+    Mutex::new(WatchState {
+        last_check: None,
+        last_search: None,
+        since: chrono::Utc::now() - chrono::Duration::minutes(15),
+        seen: HashMap::new(),
+        status: WatchStatus::default(),
+    })
+});
+static WATCH_POKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The gh accounts to watch: every account configured for an owner.
+fn watch_accounts(cfg: &PrReviewConfig) -> Vec<String> {
+    let mut accounts: Vec<String> = cfg.accounts.values().cloned().collect();
+    accounts.sort();
+    accounts.dedup();
+    accounts
+}
+
+fn account_token(account: &str) -> Option<String> {
+    if let Some((tok, at)) = TOKEN_CACHE.lock().get(account) {
+        if at.elapsed() < std::time::Duration::from_secs(600) {
+            return Some(tok.clone());
+        }
+    }
+    let tok = gh(&["auth", "token", "--user", account], None).ok()?.trim().to_string();
+    TOKEN_CACHE.lock().insert(account.to_string(), (tok.clone(), std::time::Instant::now()));
+    Some(tok)
+}
+
+const WATCH_SEARCH_QUERY: &str = "query($q:String!,$after:String){search(query:$q,type:ISSUE,first:100,after:$after){\
+    pageInfo{hasNextPage endCursor} nodes{... on PullRequest{number title url isDraft state headRefOid headRefName \
+    baseRefName reviewDecision author{login} repository{nameWithOwner} \
+    commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}";
+
+struct WatchedPr {
+    repo: String,
+    gh: GhPr,
+    review_decision: Option<String>,
+    checks_state: Option<String>,
+}
+
+/// James's open, non-draft PRs as `account`, across every repo.
+fn search_my_prs(account: &str) -> Result<Vec<WatchedPr>, String> {
+    let token = account_token(account).ok_or_else(|| format!("no gh token for {}", account))?;
+    let mut out = Vec::new();
+    let mut after: Option<String> = None;
+    for _ in 0..5 {
+        let q = "-f".to_string();
+        let mut args = vec![
+            "api".to_string(), "graphql".into(),
+            "-f".into(), format!("query={}", WATCH_SEARCH_QUERY),
+            q, "q=is:pr is:open author:@me draft:false archived:false".into(),
+        ];
+        if let Some(a) = &after {
+            args.push("-f".into());
+            args.push(format!("after={}", a));
+        }
+        let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let raw = gh(&args_ref, Some(&token))?;
+        let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("search: {}", e))?;
+        let search = v.pointer("/data/search").ok_or("search: no data")?;
+        for n in search.get("nodes").and_then(|n| n.as_array()).into_iter().flatten() {
+            let Some(repo) = n.pointer("/repository/nameWithOwner").and_then(|v| v.as_str()) else { continue };
+            let s = |p: &str| n.pointer(p).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let opt = |p: &str| n.pointer(p).and_then(|v| v.as_str()).map(|x| x.to_string());
+            out.push(WatchedPr {
+                repo: repo.to_string(),
+                gh: GhPr {
+                    number: n.get("number").and_then(|v| v.as_i64()).unwrap_or(0),
+                    title: s("/title"),
+                    url: s("/url"),
+                    author: GhAuthor { login: s("/author/login") },
+                    is_draft: n.get("isDraft").and_then(|v| v.as_bool()).unwrap_or(false),
+                    head_ref_oid: s("/headRefOid"),
+                    head_ref_name: s("/headRefName"),
+                    base_ref_name: s("/baseRefName"),
+                    state: s("/state"),
+                },
+                review_decision: opt("/reviewDecision"),
+                checks_state: opt("/commits/nodes/0/commit/statusCheckRollup/state"),
+            });
+        }
+        if search.pointer("/pageInfo/hasNextPage").and_then(|v| v.as_bool()) != Some(true) {
+            break;
+        }
+        after = search.pointer("/pageInfo/endCursor").and_then(|v| v.as_str()).map(|s| s.to_string());
+    }
+    Ok(out)
+}
+
+fn is_failing(checks: Option<&str>) -> bool {
+    matches!(checks, Some("FAILURE") | Some("ERROR"))
+}
+
+/// Add or refresh one of James's PRs. Returns true when newly added.
+fn upsert_watched(cfg: &PrReviewConfig, w: &WatchedPr) -> Result<bool, String> {
+    let existing = db_get(&w.repo, w.gh.number);
+    match existing {
+        // Tracked some other way (added by hand), or ignored: leave it
+        Some(p) if p.state == "ignored" || ((p.state == "new" || p.state == "active") && !p.watched) => Ok(false),
+        Some(p) if p.state == "new" || p.state == "active" => {
+            let was_failing = is_failing(p.checks_state.as_deref());
+            let had_checks = p.checks_state.is_some();
+            let repo = p.repo.clone();
+            let mut pr = record_from(cfg, &repo, &w.gh, Some(p));
+            pr.head_sha = w.gh.head_ref_oid.clone();
+            pr.review_decision = w.review_decision.clone();
+            pr.checks_state = w.checks_state.clone();
+            db_save(&mut pr)?;
+            if had_checks && !was_failing && is_failing(pr.checks_state.as_deref()) {
+                queue_event(&pr.repo, pr.number, format!("CI checks are failing at head {}.", pr.head_sha));
+            }
+            Ok(false)
+        }
+        existing => {
+            let mut pr = record_from(cfg, &w.repo, &w.gh, existing);
+            pr.head_sha = w.gh.head_ref_oid.clone();
+            pr.state = "new".into();
+            pr.watched = true;
+            pr.last_reviewed_sha = None;
+            pr.review_decision = w.review_decision.clone();
+            pr.checks_state = w.checks_state.clone();
+            db_save(&mut pr)?;
+            Ok(true)
+        }
+    }
+}
+
+/// Find James's open PRs outside the owned repos; add new ones, refresh the
+/// rest, and close the watched ones that were merged, closed or turned draft.
+pub fn watch_search(cfg: &PrReviewConfig) -> Result<WatchReport, String> {
+    let mut report = WatchReport::default();
+    let mut found: Vec<WatchedPr> = Vec::new();
+    for account in watch_accounts(cfg) {
+        found.extend(search_my_prs(&account)?);
+    }
+    let mut open: HashSet<(String, i64)> = HashSet::new();
+    for w in found.iter().filter(|w| !is_owned(cfg, &w.repo) && !w.gh.is_draft) {
+        open.insert((w.repo.to_lowercase(), w.gh.number));
+        match upsert_watched(cfg, w) {
+            Ok(true) => report.added.push(format!("{}#{}", w.repo, w.gh.number)),
+            Ok(false) => {}
+            Err(e) => report.errors.push(format!("{}#{}: {}", w.repo, w.gh.number, e)),
+        }
+    }
+    for pr in db_list(false).into_iter().filter(|p| p.watched && (p.state == "new" || p.state == "active")) {
+        if open.contains(&(pr.repo.to_lowercase(), pr.number)) {
+            continue;
+        }
+        // Not in the search: merged, closed or back to draft. Confirm first,
+        // the search index can lag a fresh PR.
+        match fetch_pr(cfg, &pr.repo, pr.number) {
+            Ok(gh) if gh.state == "OPEN" && !gh.is_draft => {}
+            Ok(_) => {
+                let label = format!("{}#{}", pr.repo, pr.number);
+                match teardown(cfg, pr, "closed") {
+                    Ok(_) => report.closed.push(label),
+                    Err(e) => report.errors.push(format!("{}: {}", label, e)),
+                }
+            }
+            Err(e) => report.errors.push(e),
+        }
+    }
+    let mut st = WATCH.lock();
+    st.last_search = Some(std::time::SystemTime::now());
+    st.status.last_search = Some(chrono::Local::now().to_rfc3339());
+    drop(st);
+    notify_changed();
+    Ok(report)
+}
+
+/// What a notification is about, for the session: the latest comment when
+/// GitHub names one, else a pointer to go look.
+fn describe_notification(cfg: &PrReviewConfig, repo: &str, n: &serde_json::Value, token: &str) -> Option<String> {
+    let reason = n.get("reason").and_then(|v| v.as_str()).unwrap_or("activity");
+    let subject_url = n.pointer("/subject/url").and_then(|v| v.as_str()).unwrap_or("");
+    let latest = n.pointer("/subject/latest_comment_url").and_then(|v| v.as_str()).unwrap_or("");
+    if !latest.is_empty() && latest != subject_url {
+        if let Ok(raw) = gh(&["api", latest], Some(token)) {
+            if let Ok(c) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if skip_actor(cfg, repo, c.get("user").unwrap_or(&serde_json::Value::Null)) {
+                    return None;
+                }
+                let s = |p: &str| c.pointer(p).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let path = s("/path");
+                return Some(format!(
+                    "{} commented{}:\n{}\n{}",
+                    s("/user/login"),
+                    if path.is_empty() { " on the PR".to_string() } else { format!(" on {}", path) },
+                    s("/body").trim(),
+                    s("/html_url"),
+                ));
+            }
+        }
+    }
+    Some(format!(
+        "GitHub notification ({}): new reviews, comments or a status change. Check the PR's reviews and \
+         comments for what's new since you last looked.",
+        reason.replace('_', " ")
+    ))
+}
+
+/// One pass over James's notifications: route activity on watched PRs.
+fn check_notifications(cfg: &PrReviewConfig) -> Result<(), String> {
+    let started = chrono::Utc::now();
+    let since = WATCH.lock().since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for account in watch_accounts(cfg) {
+        let token = account_token(&account).ok_or_else(|| format!("no gh token for {}", account))?;
+        let url = format!("notifications?all=true&participating=true&per_page=50&since={}", since);
+        let raw = gh(&["api", "--paginate", &url, "-q", ".[]"], Some(&token))?;
+        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+            let Ok(n) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            if n.pointer("/subject/type").and_then(|v| v.as_str()) != Some("PullRequest") {
+                continue;
+            }
+            let id = n.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let updated = n.get("updated_at").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let Some(repo) = n.pointer("/repository/full_name").and_then(|v| v.as_str()) else { continue };
+            let Some(number) = n
+                .pointer("/subject/url")
+                .and_then(|v| v.as_str())
+                .and_then(|u| u.rsplit('/').next())
+                .and_then(|x| x.parse::<i64>().ok())
+            else {
+                continue;
+            };
+            let Some(pr) = db_get(repo, number).filter(|p| p.watched && (p.state == "new" || p.state == "active")) else {
+                continue;
+            };
+            {
+                let mut st = WATCH.lock();
+                if st.seen.get(&id) == Some(&updated) {
+                    continue;
+                }
+                if st.seen.len() > 2000 {
+                    st.seen.clear();
+                }
+                st.seen.insert(id, updated);
+            }
+            if n.get("reason").and_then(|v| v.as_str()) == Some("state_change") {
+                // Merged or closed: the next search would catch it, but don't wait
+                if let Ok(gh) = fetch_pr(cfg, &pr.repo, pr.number) {
+                    if gh.state != "OPEN" {
+                        teardown(cfg, pr, "closed")?;
+                        continue;
+                    }
+                }
+            }
+            if let Some(text) = describe_notification(cfg, repo, &n, &token) {
+                println!("[pr-watch] {}#{}: activity", pr.repo, pr.number);
+                queue_event(&pr.repo, pr.number, text);
+            }
+        }
+    }
+    let mut st = WATCH.lock();
+    // Overlap the next window a little: GitHub's updated_at can trail the event
+    st.since = started - chrono::Duration::minutes(2);
+    st.last_check = Some(std::time::SystemTime::now());
+    st.status.last_notifications_check = Some(chrono::Local::now().to_rfc3339());
+    Ok(())
+}
+
+fn in_active_hours(w: &WatchConfig) -> bool {
+    use chrono::{Datelike, Timelike};
+    let now = chrono::Local::now();
+    if w.weekdays_only && now.weekday().number_from_monday() > 5 {
+        return false;
+    }
+    (w.active_start_hour..w.active_end_hour).contains(&now.hour())
+}
+
+/// Background loop: wakes every 15 s and runs whichever check is due. A
+/// poke (the PR window gaining focus) or a jump in wall-clock time (the Mac
+/// waking up) makes both due now.
+pub fn start_watcher() {
+    std::thread::spawn(|| {
+        let mut last_tick = std::time::SystemTime::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            let now = std::time::SystemTime::now();
+            let woke = now.duration_since(last_tick).map(|d| d.as_secs() > 120).unwrap_or(false);
+            last_tick = now;
+            let cfg = load_config();
+            if !cfg.watch.enabled {
+                continue;
+            }
+            let poked = WATCH_POKE.swap(false, std::sync::atomic::Ordering::SeqCst) || woke;
+            let (last_check, last_search) = {
+                let st = WATCH.lock();
+                (st.last_check, st.last_search)
+            };
+            let elapsed = |t: Option<std::time::SystemTime>| {
+                t.and_then(|t| now.duration_since(t).ok()).map(|d| d.as_secs()).unwrap_or(u64::MAX)
+            };
+            let every = if in_active_hours(&cfg.watch) { cfg.watch.active_minutes } else { cfg.watch.idle_minutes };
+            // A poke still waits 30 s since the last check, so focus flapping is free
+            let search_due = elapsed(last_search) >= cfg.watch.search_minutes.max(1) * 60
+                || (poked && elapsed(last_search) >= 30);
+            let check_due = elapsed(last_check) >= every.max(1) * 60 || (poked && elapsed(last_check) >= 30);
+            if search_due {
+                let r = watch_search(&cfg);
+                let err = match r {
+                    Ok(r) if r.errors.is_empty() => None,
+                    Ok(r) => Some(r.errors.join("; ")),
+                    Err(e) => Some(e),
+                };
+                if let Some(e) = &err {
+                    eprintln!("[pr-watch] search: {}", e);
+                }
+                WATCH.lock().status.last_error = err;
+            }
+            if check_due {
+                if let Err(e) = check_notifications(&cfg) {
+                    eprintln!("[pr-watch] notifications: {}", e);
+                    let mut st = WATCH.lock();
+                    st.status.last_error = Some(e);
+                    // Try again next interval rather than every tick
+                    st.last_check = Some(now);
+                }
+            }
+        }
+    });
+}
+
+pub fn watch_status() -> WatchStatus {
+    let mut status = WATCH.lock().status.clone();
+    status.watching = db_list(false).iter().filter(|p| p.watched && p.state != "ignored").count();
+    status
 }
 
 // ---------------------------------------------------------------------------
@@ -1335,6 +1816,26 @@ pub async fn pr_set_ignored(repo: String, number: i64, ignored: bool) -> Result<
     blocking(move || set_ignored(&repo, number, ignored)).await?
 }
 
+#[tauri::command]
+pub fn pr_watch_poke() {
+    WATCH_POKE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub async fn pr_watch_get() -> Result<serde_json::Value, String> {
+    blocking(|| serde_json::json!({ "config": load_config().watch, "status": watch_status() })).await
+}
+
+#[tauri::command]
+pub async fn pr_watch_set(watch: WatchConfig) -> Result<(), String> {
+    blocking(move || {
+        let mut cfg = load_config();
+        cfg.watch = watch;
+        save_config(&cfg)
+    })
+    .await?
+}
+
 // ---------------------------------------------------------------------------
 // Local HTTP API (same-machine, local token): /api/prs/*
 // ---------------------------------------------------------------------------
@@ -1353,6 +1854,24 @@ async fn on_blocking<T: Serialize + Send + 'static>(
         Ok(r) => json_result(r),
         Err(e) => json_result::<()>(Err(e.to_string())),
     }
+}
+
+/// Run both watch checks now. `since_minutes` re-reads that much notification
+/// history (a manual backfill, e.g. after the Mac was off).
+pub async fn api_watch_check(body: Option<Json<serde_json::Value>>) -> axum::response::Response {
+    let since_minutes = body.and_then(|b| b.get("since_minutes").and_then(|v| v.as_i64()));
+    on_blocking(move || {
+        if let Some(m) = since_minutes {
+            let mut st = WATCH.lock();
+            st.since = chrono::Utc::now() - chrono::Duration::minutes(m);
+            st.seen.clear();
+        }
+        let cfg = load_config();
+        let search = watch_search(&cfg)?;
+        check_notifications(&cfg)?;
+        Ok(serde_json::json!({ "search": search, "status": watch_status() }))
+    })
+    .await
 }
 
 pub async fn api_list() -> axum::response::Response {

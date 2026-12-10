@@ -4908,6 +4908,11 @@ code.local-path {
   background: var(--text-dim);
 }
 .pr-status-new .pr-dot { background: transparent; border: 1.5px solid var(--text-muted); width: 6px; height: 6px; }
+.pr-status-watching .pr-dot { background: transparent; border: 1.5px dashed var(--text-muted); width: 6px; height: 6px; }
+.pr-watch-label.good { color: #3fb950; }
+.pr-watch-label.bad { color: #f85149; }
+.settings-inline-row { display: flex; gap: 12px; flex-wrap: wrap; }
+.settings-inline-row .form-group { flex: 1; min-width: 140px; }
 .pr-status-working .pr-dot { background: var(--accent-yellow); animation: pr-pulse 1.2s ease-in-out infinite; }
 .pr-status-unread .pr-dot { background: var(--accent-blue); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-blue) 35%, transparent); }
 .pr-status-unread .pr-tab-title { color: var(--text-primary); font-weight: 600; }

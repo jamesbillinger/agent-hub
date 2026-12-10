@@ -155,7 +155,11 @@ window `src/pr-window.ts`, skill `~/.claude-work/skills/pr-review/SKILL.md`.
   into its layout to show the active tab's session.
 - Every new window label must be listed in `src-tauri/capabilities/default.json`,
   or the window gets no IPC: `invoke`/`listen` hang and HTTP execute times out.
-- Local API (local token): `GET /api/prs`, `POST /api/prs/sync|add|start|ignore`.
+- James's own PRs in non-owned repos are *watched* by polling (search +
+  notifications, `start_watcher` in `pr_review.rs`): a tab at once, a session
+  only on activity. Intervals are in Settings → PR Reviews (`watch` in
+  `pr-reviews.json`); off by default in dev builds.
+- Local API (local token): `GET /api/prs`, `POST /api/prs/sync|add|start|ignore|watch-check`.
 
 ## Session Subtitles (Haiku)
 

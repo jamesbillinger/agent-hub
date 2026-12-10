@@ -10217,6 +10217,7 @@ async function showSettingsModal(): Promise<void> {
   settingsReadAloudCheckbox.checked = appSettings.read_aloud_enabled ?? false;
   settingsActiveSessionsGroupCheckbox.checked = appSettings.show_active_sessions_group ?? true;
   settingsAiTitlesCheckbox.checked = appSettings.ai_titles_enabled ?? true;
+  void loadPrWatchSettings();
   settingsPromptSuggestionsCheckbox.checked = appSettings.prompt_suggestions_enabled ?? true;
   (document.getElementById("settings-idle-compact") as HTMLInputElement).checked = appSettings.idle_compact_enabled ?? true;
   (document.getElementById("settings-idle-compact-min") as HTMLInputElement).value =
@@ -10347,6 +10348,69 @@ async function populateWebInterfaceUrl(): Promise<void> {
   }
 }
 
+// PR watching settings live in pr-reviews.json (owned by src-tauri/src/pr_review.rs),
+// not AppSettings: they're read and written separately from the main form.
+interface PrWatchConfig {
+  enabled: boolean;
+  active_minutes: number;
+  idle_minutes: number;
+  search_minutes: number;
+  active_start_hour: number;
+  active_end_hour: number;
+  weekdays_only: boolean;
+}
+let prWatchLoaded: PrWatchConfig | null = null;
+const prWatchInput = (id: string) => document.getElementById(id) as HTMLInputElement;
+
+async function loadPrWatchSettings(): Promise<void> {
+  prWatchLoaded = null;
+  try {
+    const r = await invoke<{
+      config: PrWatchConfig;
+      status: { last_notifications_check: string | null; watching: number; last_error: string | null };
+    }>("pr_watch_get");
+    const c = r.config;
+    prWatchInput("settings-pr-watch").checked = c.enabled;
+    prWatchInput("settings-pr-watch-active").value = String(c.active_minutes);
+    prWatchInput("settings-pr-watch-idle").value = String(c.idle_minutes);
+    prWatchInput("settings-pr-watch-search").value = String(c.search_minutes);
+    prWatchInput("settings-pr-watch-start").value = String(c.active_start_hour);
+    prWatchInput("settings-pr-watch-end").value = String(c.active_end_hour);
+    prWatchInput("settings-pr-watch-weekdays").checked = c.weekdays_only;
+    const s = r.status;
+    const last = s.last_notifications_check ? new Date(s.last_notifications_check).toLocaleTimeString() : "not yet";
+    document.getElementById("settings-pr-watch-status")!.textContent =
+      `Watching ${s.watching} PRs; last checked ${last}.` + (s.last_error ? ` Last error: ${s.last_error}` : "");
+    prWatchLoaded = c;
+  } catch {
+    // Not available on this platform: hide the section
+    document.getElementById("settings-pr-watch-section")?.setAttribute("hidden", "");
+  }
+}
+
+async function savePrWatchSettings(): Promise<void> {
+  if (!prWatchLoaded) return;
+  const num = (id: string, fallback: number, min: number, max: number) => {
+    const n = parseInt(prWatchInput(id).value, 10);
+    return isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+  };
+  const watch: PrWatchConfig = {
+    enabled: prWatchInput("settings-pr-watch").checked,
+    active_minutes: num("settings-pr-watch-active", prWatchLoaded.active_minutes, 1, 120),
+    idle_minutes: num("settings-pr-watch-idle", prWatchLoaded.idle_minutes, 1, 240),
+    search_minutes: num("settings-pr-watch-search", prWatchLoaded.search_minutes, 1, 240),
+    active_start_hour: num("settings-pr-watch-start", prWatchLoaded.active_start_hour, 0, 23),
+    active_end_hour: num("settings-pr-watch-end", prWatchLoaded.active_end_hour, 1, 24),
+    weekdays_only: prWatchInput("settings-pr-watch-weekdays").checked,
+  };
+  if (JSON.stringify(watch) === JSON.stringify(prWatchLoaded)) return;
+  try {
+    await invoke("pr_watch_set", { watch });
+  } catch (err) {
+    console.error("Failed to save PR watch settings:", err);
+  }
+}
+
 async function saveSettings(): Promise<void> {
   const oldConfigDir = appSettings.claude_config_dir || null;
   appSettings = {
@@ -10387,6 +10451,8 @@ async function saveSettings(): Promise<void> {
   } catch (err) {
     console.error("Failed to save app settings:", err);
   }
+
+  await savePrWatchSettings();
 
   // Apply theme immediately
   await applyTheme();

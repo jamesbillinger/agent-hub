@@ -40,6 +40,10 @@ interface PrReview {
   added_manually: boolean;
   created_at: string;
   updated_at: string;
+  /** Your own PR in a repo that isn't owned: watched, session on first activity. */
+  watched: boolean;
+  review_decision: string | null;
+  checks_state: string | null;
 }
 
 interface GhUser { login?: string }
@@ -250,22 +254,33 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
 
   function tabStatus(pr: PrReview): string {
     if (pr.state === "ignored") return "ignored";
-    if (!pr.session_id) return "new";
+    if (!pr.session_id) return pr.watched ? "watching" : "new";
     if (host.isProcessing(pr.session_id) || working.has(pr.session_id)) return "working";
     if (unread.has(keyOf(pr))) return "unread";
     return "idle";
   }
   const STATUS_TITLES: Record<string, string> = {
     new: "Not reviewed yet", working: "Claude is working", unread: "Claude finished a turn you haven't seen",
-    idle: "Idle", ignored: "Ignored",
+    idle: "Idle", ignored: "Ignored", watching: "Watching: a session starts when someone comments or reviews",
   };
 
-  const SECTIONS: Array<{ title: string; statuses: string[] }> = [
-    { title: "Needs a look", statuses: ["unread"] },
-    { title: "In review", statuses: ["working", "idle"] },
-    { title: "Not started", statuses: ["new"] },
-    { title: "Ignored", statuses: ["ignored"] },
-  ];
+  const SECTIONS = ["Needs a look", "In review", "Mine elsewhere", "Not started", "Ignored"] as const;
+  function sectionOf(pr: PrReview): (typeof SECTIONS)[number] {
+    const status = tabStatus(pr);
+    if (status === "unread") return "Needs a look";
+    if (status === "working") return "In review";
+    if (status === "ignored") return "Ignored";
+    // Your PRs elsewhere stay together until they need you
+    if (pr.watched) return "Mine elsewhere";
+    return status === "new" ? "Not started" : "In review";
+  }
+  /** Where one of your watched PRs stands, for its tab. */
+  function watchLabel(pr: PrReview): { text: string; cls: string } {
+    if (pr.checks_state === "FAILURE" || pr.checks_state === "ERROR") return { text: "checks failing", cls: "bad" };
+    if (pr.review_decision === "CHANGES_REQUESTED") return { text: "changes requested", cls: "bad" };
+    if (pr.review_decision === "APPROVED") return { text: "approved", cls: "good" };
+    return { text: "waiting on review", cls: "" };
+  }
 
   function renderTabs() {
     const list = visiblePrs().sort((a, b) => b.created_at.localeCompare(a.created_at));
@@ -273,12 +288,15 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
     if (list.length === 0) {
       tabsEl.innerHTML = `<p class="pr-muted pr-tabs-empty">No PRs. Press Sync, or paste a PR link above.</p>`;
     }
+    // Your PRs elsewhere: the ones that need you first
+    const watchRank = (p: PrReview) => ({ bad: 0, good: 1, "": 2 } as Record<string, number>)[watchLabel(p).cls];
     for (const section of SECTIONS) {
-      const items = list.filter((p) => section.statuses.includes(tabStatus(p)));
+      const items = list.filter((p) => sectionOf(p) === section);
+      if (section === "Mine elsewhere") items.sort((a, b) => watchRank(a) - watchRank(b));
       if (items.length === 0) continue;
       const header = document.createElement("div");
       header.className = "pr-section";
-      header.innerHTML = `<span>${section.title}</span><span class="pr-count">${items.length}</span>`;
+      header.innerHTML = `<span>${section}</span><span class="pr-count">${items.length}</span>`;
       tabsEl.appendChild(header);
       for (const pr of items) {
         const key = keyOf(pr);
@@ -292,7 +310,9 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
           <div class="pr-tab-text">
             <div class="pr-tab-title">${esc(pr.title)}</div>
             <div class="pr-tab-meta"><span class="pr-tab-label">${esc(shortRepo(pr.repo))}#${pr.number}</span>
-              · ${pr.is_own ? "self-review" : esc(pr.author)}${pr.is_draft ? " · draft" : ""}</div>
+              · ${pr.watched
+                ? `<span class="pr-watch-label ${watchLabel(pr).cls}">${watchLabel(pr).text}</span>`
+                : (pr.is_own ? "self-review" : esc(pr.author)) + (pr.is_draft ? " · draft" : "")}</div>
           </div>`;
         tab.addEventListener("click", () => void select(key));
         tab.addEventListener("contextmenu", (e) => {
@@ -332,7 +352,7 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
       menuEl!.appendChild(b);
     };
     item("Open on GitHub", () => void host.openUrl(pr.url));
-    if (pr.state === "new") item("Start review", () => void startReview(pr));
+    if (pr.state === "new") item(pr.watched ? "Start session now" : "Start review", () => void startReview(pr));
     if (pr.state === "ignored") item("Un-ignore", () => void setIgnored(pr, false));
     else item("Ignore", () => void setIgnored(pr, true));
     document.body.appendChild(menuEl);
@@ -381,7 +401,10 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
           <button class="pr-primary">Un-ignore</button></div>`;
         startEl.querySelector("button")!.addEventListener("click", () => void setIgnored(pr, false));
       } else {
-        startEl.innerHTML = `<div class="pr-start-box">
+        startEl.innerHTML = pr.watched ? `<div class="pr-start-box">
+          <p>Watching your PR <strong>${esc(shortRepo(pr.repo))}#${pr.number}</strong>: ${watchLabel(pr).text}.</p>
+          <p class="pr-muted">A session starts on its own when someone comments or reviews.</p>
+          <button class="pr-primary">Start session now</button></div>` : `<div class="pr-start-box">
           <p><strong>${esc(shortRepo(pr.repo))}#${pr.number}</strong> hasn't been reviewed yet.</p>
           <p class="pr-muted">${pr.is_own ? "Your PR: a self-review, findings stay in the session." : `By ${esc(pr.author)}.`}</p>
           <button class="pr-primary">Start review</button></div>`;
@@ -762,6 +785,10 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
       }
     }, 400);
   };
+  // Looking at the window: check GitHub now rather than at the next interval
+  await win.onFocusChanged(({ payload: focused }) => {
+    if (focused) invoke("pr_watch_poke").catch(() => {});
+  });
   await win.onResized(saveGeometry);
   await win.onMoved(saveGeometry);
 

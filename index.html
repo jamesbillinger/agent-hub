@@ -326,6 +326,47 @@
           </div>
         </div>
 
+        <div class="settings-section" id="settings-pr-watch-section">
+          <h3>PR Reviews</h3>
+          <div class="form-group checkbox-group">
+            <label for="settings-pr-watch">
+              <input type="checkbox" id="settings-pr-watch" />
+              Watch my PRs in other repos
+            </label>
+            <p class="form-hint">Your open PRs in repos without the webhook get a tab under "Mine elsewhere". GitHub is polled for comments and reviews on them; a session starts when one arrives. <span id="settings-pr-watch-status"></span></p>
+          </div>
+          <div class="settings-inline-row">
+            <div class="form-group">
+              <label for="settings-pr-watch-active">Check every (min), working hours</label>
+              <input type="number" id="settings-pr-watch-active" min="1" max="120" />
+            </div>
+            <div class="form-group">
+              <label for="settings-pr-watch-idle">Check every (min), otherwise</label>
+              <input type="number" id="settings-pr-watch-idle" min="1" max="240" />
+            </div>
+            <div class="form-group">
+              <label for="settings-pr-watch-search">Look for new/closed PRs every (min)</label>
+              <input type="number" id="settings-pr-watch-search" min="1" max="240" />
+            </div>
+          </div>
+          <div class="settings-inline-row">
+            <div class="form-group">
+              <label for="settings-pr-watch-start">Working hours from (hour, 0-23)</label>
+              <input type="number" id="settings-pr-watch-start" min="0" max="23" />
+            </div>
+            <div class="form-group">
+              <label for="settings-pr-watch-end">to (hour, 1-24)</label>
+              <input type="number" id="settings-pr-watch-end" min="1" max="24" />
+            </div>
+            <div class="form-group checkbox-group">
+              <label for="settings-pr-watch-weekdays">
+                <input type="checkbox" id="settings-pr-watch-weekdays" />
+                Weekdays only
+              </label>
+            </div>
+          </div>
+        </div>
+
         <div class="settings-section">
           <h3>Session List</h3>
           <div class="form-group checkbox-group">
