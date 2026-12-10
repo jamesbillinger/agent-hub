@@ -221,8 +221,8 @@ webhook (that needs admin on each), so the app polls:
   pointer to go look). `all=true` matters: without it, anything James already
   read on GitHub would be skipped. Runs every `active_minutes` in working
   hours, `idle_minutes` otherwise, and on focus or wake (wall-clock jump).
-- A watched PR has a tab from the start ("Mine elsewhere", sorted failing /
-  changes requested / approved / waiting) but **no session until something
+- A watched PR has a tab from the start ("Mine elsewhere"; every section is
+  sorted by last update on GitHub, newest first) but **no session until something
   happens**. The first event starts the session in mode `watching`, with the
   event in the opening message. The skill's `watching` mode summarizes,
   drafts replies or fixes, and posts or pushes nothing without James's OK.

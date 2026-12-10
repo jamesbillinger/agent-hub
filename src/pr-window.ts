@@ -44,6 +44,8 @@ interface PrReview {
   watched: boolean;
   review_decision: string | null;
   checks_state: string | null;
+  /** Last change on GitHub (or last activity we heard of); the list sorts by it. */
+  gh_updated_at: string | null;
 }
 
 interface GhUser { login?: string }
@@ -283,16 +285,15 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
   }
 
   function renderTabs() {
-    const list = visiblePrs().sort((a, b) => b.created_at.localeCompare(a.created_at));
+    // Most recently updated on GitHub first
+    const lastUpdated = (p: PrReview) => p.gh_updated_at || p.created_at;
+    const list = visiblePrs().sort((a, b) => lastUpdated(b).localeCompare(lastUpdated(a)));
     tabsEl.innerHTML = "";
     if (list.length === 0) {
       tabsEl.innerHTML = `<p class="pr-muted pr-tabs-empty">No PRs. Press Sync, or paste a PR link above.</p>`;
     }
-    // Your PRs elsewhere: the ones that need you first
-    const watchRank = (p: PrReview) => ({ bad: 0, good: 1, "": 2 } as Record<string, number>)[watchLabel(p).cls];
     for (const section of SECTIONS) {
       const items = list.filter((p) => sectionOf(p) === section);
-      if (section === "Mine elsewhere") items.sort((a, b) => watchRank(a) - watchRank(b));
       if (items.length === 0) continue;
       const header = document.createElement("div");
       header.className = "pr-section";

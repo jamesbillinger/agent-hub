@@ -187,6 +187,9 @@ pub struct PrReview {
     pub review_decision: Option<String>,
     /// Rollup of the head commit's checks (SUCCESS, FAILURE, PENDING, ...).
     pub checks_state: Option<String>,
+    /// When the PR last changed on GitHub, or when we last heard of activity
+    /// on it; the PR list sorts by it.
+    pub gh_updated_at: Option<String>,
 }
 
 pub fn run_migrations(conn: &Connection) {
@@ -219,6 +222,7 @@ pub fn run_migrations(conn: &Connection) {
         "ALTER TABLE pr_reviews ADD COLUMN watched INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE pr_reviews ADD COLUMN review_decision TEXT",
         "ALTER TABLE pr_reviews ADD COLUMN checks_state TEXT",
+        "ALTER TABLE pr_reviews ADD COLUMN gh_updated_at TEXT",
     ] {
         let _ = conn.execute(sql, []);
     }
@@ -226,7 +230,7 @@ pub fn run_migrations(conn: &Connection) {
 
 const PR_COLUMNS: &str = "repo, number, title, url, author, is_own, is_draft, head_sha, head_ref, base_ref, \
     last_reviewed_sha, session_id, worktree_path, state, added_manually, created_at, updated_at, \
-    watched, review_decision, checks_state";
+    watched, review_decision, checks_state, gh_updated_at";
 
 fn row_to_pr(r: &rusqlite::Row) -> rusqlite::Result<PrReview> {
     Ok(PrReview {
@@ -250,6 +254,7 @@ fn row_to_pr(r: &rusqlite::Row) -> rusqlite::Result<PrReview> {
         watched: r.get::<_, i32>(17)? != 0,
         review_decision: r.get(18)?,
         checks_state: r.get(19)?,
+        gh_updated_at: r.get(20)?,
     })
 }
 
@@ -292,7 +297,7 @@ fn db_save(pr: &mut PrReview) -> Result<(), String> {
     let conn = DB_CONNECTION.lock();
     conn.execute(
         &format!(
-            "INSERT INTO pr_reviews ({}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+            "INSERT INTO pr_reviews ({}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
              ON CONFLICT(repo, number) DO UPDATE SET
                title=excluded.title, url=excluded.url, author=excluded.author, is_own=excluded.is_own,
                is_draft=excluded.is_draft, head_sha=excluded.head_sha, head_ref=excluded.head_ref,
@@ -300,7 +305,7 @@ fn db_save(pr: &mut PrReview) -> Result<(), String> {
                session_id=excluded.session_id, worktree_path=excluded.worktree_path, state=excluded.state,
                added_manually=excluded.added_manually, updated_at=excluded.updated_at,
                watched=excluded.watched, review_decision=excluded.review_decision,
-               checks_state=excluded.checks_state",
+               checks_state=excluded.checks_state, gh_updated_at=excluded.gh_updated_at",
             PR_COLUMNS
         ),
         params![
@@ -324,6 +329,7 @@ fn db_save(pr: &mut PrReview) -> Result<(), String> {
             pr.watched as i32,
             pr.review_decision,
             pr.checks_state,
+            pr.gh_updated_at,
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -447,6 +453,9 @@ pub struct GhPr {
     pub base_ref_name: String,
     #[serde(default)]
     pub state: String,
+    /// When the PR last changed on GitHub (ISO 8601).
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -455,7 +464,7 @@ pub struct GhAuthor {
     pub login: String,
 }
 
-const GH_PR_FIELDS: &str = "number,title,url,author,isDraft,headRefOid,headRefName,baseRefName,state";
+const GH_PR_FIELDS: &str = "number,title,url,author,isDraft,headRefOid,headRefName,baseRefName,state,updatedAt";
 
 fn fetch_pr(cfg: &PrReviewConfig, repo: &str, number: i64) -> Result<GhPr, String> {
     let token = token_for(cfg, repo);
@@ -870,6 +879,7 @@ fn record_from(cfg: &PrReviewConfig, repo: &str, gh: &GhPr, existing: Option<PrR
         watched: false,
         review_decision: None,
         checks_state: None,
+        gh_updated_at: None,
     });
     pr.title = gh.title.clone();
     pr.url = gh.url.clone();
@@ -878,6 +888,9 @@ fn record_from(cfg: &PrReviewConfig, repo: &str, gh: &GhPr, existing: Option<PrR
     pr.is_draft = gh.is_draft;
     pr.head_ref = gh.head_ref_name.clone();
     pr.base_ref = gh.base_ref_name.clone();
+    if !gh.updated_at.is_empty() {
+        pr.gh_updated_at = Some(gh.updated_at.clone());
+    }
     pr
 }
 
@@ -1132,6 +1145,7 @@ fn gh_pr_from_webhook(pr: &serde_json::Value) -> Option<GhPr> {
         head_ref_name: s("/head/ref"),
         base_ref_name: s("/base/ref"),
         state: if pr.get("merged").and_then(|v| v.as_bool()).unwrap_or(false) { "MERGED".into() } else { s("/state").to_uppercase() },
+        updated_at: s("/updated_at"),
     })
 }
 
@@ -1240,6 +1254,13 @@ fn queue_event(repo: &str, number: i64, text: String) {
     }) else {
         return; // not reviewing this PR (yet): nothing to tell
     };
+    {
+        // Comments and reviews don't come with the PR's updated_at: activity is now
+        let mut pr = pr.clone();
+        pr.gh_updated_at = Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        let _ = db_save(&mut pr);
+        notify_changed();
+    }
     let key = format!("{}#{}", pr.repo, pr.number);
     let first = {
         let mut pending = PENDING_EVENTS.lock();
@@ -1356,7 +1377,7 @@ fn account_token(account: &str) -> Option<String> {
 
 const WATCH_SEARCH_QUERY: &str = "query($q:String!,$after:String){search(query:$q,type:ISSUE,first:100,after:$after){\
     pageInfo{hasNextPage endCursor} nodes{... on PullRequest{number title url isDraft state headRefOid headRefName \
-    baseRefName reviewDecision author{login} repository{nameWithOwner} \
+    baseRefName reviewDecision updatedAt author{login} repository{nameWithOwner} \
     commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}";
 
 struct WatchedPr {
@@ -1402,6 +1423,7 @@ fn search_my_prs(account: &str) -> Result<Vec<WatchedPr>, String> {
                     head_ref_name: s("/headRefName"),
                     base_ref_name: s("/baseRefName"),
                     state: s("/state"),
+                    updated_at: s("/updatedAt"),
                 },
                 review_decision: opt("/reviewDecision"),
                 checks_state: opt("/commits/nodes/0/commit/statusCheckRollup/state"),
@@ -1601,6 +1623,11 @@ fn in_active_hours(w: &WatchConfig) -> bool {
 /// waking up) makes both due now.
 pub fn start_watcher() {
     std::thread::spawn(|| {
+        // Catch up on what happened while the app was down (closed PRs, last
+        // update times) before settling into the poll loop
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        let r = sync(false);
+        println!("[pr] startup sync: {} open, {} closed, {} errors", r.open_prs, r.closed.len(), r.errors.len());
         let mut last_tick = std::time::SystemTime::now();
         loop {
             std::thread::sleep(std::time::Duration::from_secs(15));
