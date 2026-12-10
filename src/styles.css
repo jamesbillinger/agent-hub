@@ -4898,6 +4898,11 @@ code.local-path {
   overflow: hidden;
 }
 .pr-tab-meta { font-size: 11px; color: var(--text-muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pr-tab-status { font-size: 11px; color: var(--text-muted); margin-top: 1px; }
+.pr-tab-status.good { color: #3fb950; }
+.pr-tab-status.bad { color: #f85149; }
+.pr-tab-status.unread { color: var(--accent-blue); font-weight: 600; }
+.pr-tab-status.working { color: var(--accent-yellow); }
 .pr-tab-label { font-family: Menlo, monospace; font-size: 10.5px; }
 .pr-dot {
   width: 8px;

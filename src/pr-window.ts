@@ -266,16 +266,6 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
     idle: "Idle", ignored: "Ignored", watching: "Watching: a session starts when someone comments or reviews",
   };
 
-  const SECTIONS = ["Needs a look", "In review", "Mine elsewhere", "Not started", "Ignored"] as const;
-  function sectionOf(pr: PrReview): (typeof SECTIONS)[number] {
-    const status = tabStatus(pr);
-    if (status === "unread") return "Needs a look";
-    if (status === "working") return "In review";
-    if (status === "ignored") return "Ignored";
-    // Your PRs elsewhere stay together until they need you
-    if (pr.watched) return "Mine elsewhere";
-    return status === "new" ? "Not started" : "In review";
-  }
   /** Where one of your watched PRs stands, for its tab. */
   function watchLabel(pr: PrReview): { text: string; cls: string } {
     if (pr.checks_state === "FAILURE" || pr.checks_state === "ERROR") return { text: "checks failing", cls: "bad" };
@@ -292,37 +282,42 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
     if (list.length === 0) {
       tabsEl.innerHTML = `<p class="pr-muted pr-tabs-empty">No PRs. Press Sync, or paste a PR link above.</p>`;
     }
-    for (const section of SECTIONS) {
-      const items = list.filter((p) => sectionOf(p) === section);
-      if (items.length === 0) continue;
-      const header = document.createElement("div");
-      header.className = "pr-section";
-      header.innerHTML = `<span>${section}</span><span class="pr-count">${items.length}</span>`;
-      tabsEl.appendChild(header);
-      for (const pr of items) {
-        const key = keyOf(pr);
-        const status = tabStatus(pr);
-        const tab = document.createElement("div");
-        tab.className = `pr-tab pr-status-${status}` + (key === activeKey ? " active" : "") + (pr.is_own ? " own" : "");
-        tab.dataset.key = key;
-        tab.title = `${pr.repo}#${pr.number}\n${STATUS_TITLES[status]}`;
-        tab.innerHTML = `
-          <span class="pr-dot"></span>
-          <div class="pr-tab-text">
-            <div class="pr-tab-title">${esc(pr.title)}</div>
-            <div class="pr-tab-meta"><span class="pr-tab-label">${esc(shortRepo(pr.repo))}#${pr.number}</span>
-              · ${pr.watched
-                ? `<span class="pr-watch-label ${watchLabel(pr).cls}">${watchLabel(pr).text}</span>`
-                : (pr.is_own ? "self-review" : esc(pr.author)) + (pr.is_draft ? " · draft" : "")}</div>
-          </div>`;
-        tab.addEventListener("click", () => void select(key));
-        tab.addEventListener("contextmenu", (e) => {
-          e.preventDefault();
-          showTabMenu(pr, e.clientX, e.clientY);
-        });
-        tabsEl.appendChild(tab);
-      }
+    // One flat list in update order: a row doesn't jump when you click it.
+    // Its dot says what it needs; the meta line says where it stands.
+    for (const pr of list) {
+      const key = keyOf(pr);
+      const status = tabStatus(pr);
+      const st = rowStatus(pr, status);
+      const who = pr.watched ? "mine" : pr.is_own ? "self-review" : esc(pr.author);
+      const tab = document.createElement("div");
+      tab.className = `pr-tab pr-status-${status}` + (key === activeKey ? " active" : "") + (pr.is_own ? " own" : "");
+      tab.dataset.key = key;
+      tab.title = `${pr.repo}#${pr.number}\n${STATUS_TITLES[status]}`;
+      tab.innerHTML = `
+        <span class="pr-dot"></span>
+        <div class="pr-tab-text">
+          <div class="pr-tab-title">${esc(pr.title)}</div>
+          <div class="pr-tab-meta"><span class="pr-tab-label">${esc(shortRepo(pr.repo))}#${pr.number}</span>
+            · ${who}${pr.is_draft ? " · draft" : ""}</div>
+          <div class="pr-tab-status ${st.cls}">${st.text}</div>
+        </div>`;
+      tab.addEventListener("click", () => void select(key));
+      tab.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        showTabMenu(pr, e.clientX, e.clientY);
+      });
+      tabsEl.appendChild(tab);
     }
+  }
+
+  /** The row's status line: what the session is doing, else where the PR stands. */
+  function rowStatus(pr: PrReview, status: string): { text: string; cls: string } {
+    if (status === "ignored") return { text: "ignored", cls: "" };
+    if (status === "working") return { text: "Claude is working…", cls: "working" };
+    if (status === "unread") return { text: "needs a look", cls: "unread" };
+    if (pr.watched) return watchLabel(pr);
+    if (status === "new") return { text: "not started", cls: "" };
+    return { text: "reviewed", cls: "" };
   }
 
   // Status changes (working/idle) without a list change: refresh the dots
