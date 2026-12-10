@@ -131,6 +131,9 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
   let diffCleanup: Array<() => void> = [];
   let renderToken = 0;
   const saveUnread = () => localStorage.setItem("pr-unread", JSON.stringify([...unread]));
+  // Sessions mid-turn. This window only builds a chat view for the PR on
+  // screen, so for the others it reads the turn state off the message stream.
+  const working = new Set<string>();
 
   // ---- layout: move #main (the chat view) into a PR layout ----
   const app = document.getElementById("app")!;
@@ -248,7 +251,7 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
   function tabStatus(pr: PrReview): string {
     if (pr.state === "ignored") return "ignored";
     if (!pr.session_id) return "new";
-    if (host.isProcessing(pr.session_id)) return "working";
+    if (host.isProcessing(pr.session_id) || working.has(pr.session_id)) return "working";
     if (unread.has(keyOf(pr))) return "unread";
     return "idle";
   }
@@ -709,12 +712,24 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
   }
 
   await listen("pr-reviews-changed", () => void reload());
+  await listen<{ session_id: string }>("json-process-exit", (event) => {
+    if (working.delete(event.payload.session_id)) renderTabs();
+  });
 
   // A turn finished in a PR session you're not looking at: mark it unread
   await listen<{ session_id: string; message: { type?: string } }>("json-process-message", async (event) => {
-    if (event.payload.message?.type !== "result") return;
-    const pr = prs.find((p) => p.session_id === event.payload.session_id);
+    const sessionId = event.payload.session_id;
+    const type = event.payload.message?.type;
+    const pr = prs.find((p) => p.session_id === sessionId);
     if (!pr) return;
+    if (type !== "result") {
+      if ((type === "assistant" || type === "user") && !working.has(sessionId)) {
+        working.add(sessionId);
+        renderTabs();
+      }
+      return;
+    }
+    working.delete(sessionId);
     const key = keyOf(pr);
     if (key === activeKey && (await win.isFocused())) return;
     unread.add(key);

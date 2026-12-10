@@ -137,8 +137,14 @@ pop-out, hides the sidebar and shows just that session.
 
 GitHub PRs in owned repos each get their own chat session; design and status in
 [docs/pr-review-plan.md](docs/pr-review-plan.md). Backend `src-tauri/src/pr_review.rs`,
-window `src/pr-window.ts`, skill `~/.claude/skills/pr-review/SKILL.md`.
+window `src/pr-window.ts`, skill `~/.claude-work/skills/pr-review/SKILL.md`.
 
+- The skill must be in the config dir the app launches Claude with: prod
+  sets `claude_config_dir` to `~/.claude-work`, so a skill only in
+  `~/.claude/skills` is invisible there and the session improvises without
+  its rules. `~/.claude/skills/pr-review` is a symlink to the work copy.
+- PR sessions (working dir under `/.pr-reviews/`) stay out of the main
+  window's grid and Active group (`isPrReviewSession` in `src/main.ts`).
 - Config is `pr-reviews.json` in the app data dir (owned repos, gh account per
   owner, clone roots), **not** AppSettings: the settings screen rebuilds
   AppSettings from its form on save and would wipe unknown fields.

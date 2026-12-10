@@ -4465,7 +4465,7 @@ function renderSessionListImmediate() {
   // Render "Active Sessions" docked group above the scrollable list
   if (appSettings.show_active_sessions_group) {
     const runningSessions = Array.from(sessions.values())
-      .filter(s => s.isRunning)
+      .filter(s => s.isRunning && !isPrReviewSession(s))
       .sort((a, b) => a.sortOrder - b.sortOrder);
     if (runningSessions.length > 0) {
       const activeHeaderEl = document.createElement("div");
@@ -5173,12 +5173,21 @@ function getFocusedSessionId(): string | null {
   return activeSessionId;
 }
 
+/**
+ * PR review sessions (src/pr-window.ts) belong to the PR Reviews window. They
+ * run on their own, so "running" alone mustn't put them in the main window's
+ * grid or Active group; opening one from the sidebar still shows it here.
+ */
+function isPrReviewSession(s: Session): boolean {
+  return s.workingDir.includes("/.pr-reviews/");
+}
+
 /** Sessions that should have a card: running ones, the selection, and any the user opened while in the grid. */
 function getGridSessions(): Session[] {
   // A session shown in its own window leaves the grid, so the cards that
   // remain get the space; it comes back when that window closes
   const list = Array.from(sessions.values()).filter(
-    (s) => (s.isRunning || s.id === activeSessionId || gridPinned.has(s.id))
+    (s) => ((s.isRunning && !isPrReviewSession(s)) || s.id === activeSessionId || gridPinned.has(s.id))
       && !gridDismissed.has(s.id)
       && !poppedOutSessions.has(s.id)
   );

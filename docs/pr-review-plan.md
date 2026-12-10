@@ -176,8 +176,8 @@ from GraphQL, anchored by `path` and `line`.
 
 ## The skill — `pr-review`
 
-It lives in `~/.claude/skills/pr-review/`, global because the worktrees span
-repos. The first message of each session is `/pr-review` plus a context block:
+It lives in `~/.claude-work/skills/pr-review/`, the config dir prod launches
+Claude with, and is symlinked from `~/.claude/skills/` for dev. The first message of each session is `/pr-review` plus a context block:
 repo, number, URL, author, own or other, draft, base/head SHAs, worktree path.
 Event messages have a fixed format the skill knows how to read.
 
@@ -228,7 +228,7 @@ four events above. It needs repo admin, which James has. Start with
 
 ## Review rules (James, 2026-12-09)
 
-These are in the skill at `~/.claude/skills/pr-review/SKILL.md`:
+These are in the skill at `~/.claude-work/skills/pr-review/SKILL.md` (symlinked from `~/.claude/skills`):
 
 - Simple or obvious PRs can be self-approved.
 - PRs that need changes may have the review posted automatically.
