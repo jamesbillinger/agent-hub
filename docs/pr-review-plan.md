@@ -221,9 +221,17 @@ webhook (that needs admin on each), so the app polls:
   pointer to go look). `all=true` matters: without it, anything James already
   read on GitHub would be skipped. Runs every `active_minutes` in working
   hours, `idle_minutes` otherwise, and on focus or wake (wall-clock jump).
-- A watched PR has a tab from the start (the PR list is one flat list sorted
-  by last update on GitHub, newest first; each row's dot shows unread/working
-  and a status line says where it stands, e.g. "approved", "checks failing") but **no session until something
+- A watched PR has a tab from the start. The PR list has two collapsible
+  groups, My PRs (own and watched) and Others' PRs, each sorted by last
+  update on GitHub; opening a PR never moves it.
+- Row status: the skill ends every turn with `PR status: <token>`
+  (needs-you, approved, changes-requested, commented, findings, clean,
+  waiting, ready); `on_turn_result` stores it in `session_status` with its
+  own UPDATE (never via `db_save`, so a stale copy can't clobber it). For
+  James's PRs, GitHub's state follows, worded as the reviewers' doing
+  ("reviewer approved") so a bare "approved" always means Claude approved.
+  The blue dot only means a finished turn he hasn't opened; "needs your
+  answer" means a question is waiting, and the group header counts those. but **no session until something
   happens**. The first event starts the session in mode `watching`, with the
   event in the opening message. The skill's `watching` mode summarizes,
   drafts replies or fixes, and posts or pushes nothing without James's OK.

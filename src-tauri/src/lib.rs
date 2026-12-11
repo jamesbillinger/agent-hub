@@ -2932,6 +2932,13 @@ fn spawn_json_process(
                         if is_result {
                             save_session_messages_to_db(&session_id_stdout);
                             maybe_generate_session_title(app_stdout.clone(), &session_id_stdout);
+                            #[cfg(not(target_os = "ios"))]
+                            if let Some(text) = serde_json::from_str::<serde_json::Value>(&line)
+                                .ok()
+                                .and_then(|v| v.get("result").and_then(|r| r.as_str()).map(|r| r.to_string()))
+                            {
+                                pr_review::on_turn_result(&session_id_stdout, &text);
+                            }
                         }
 
                         // Emit pre-parsed message to Tauri frontend

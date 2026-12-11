@@ -4899,10 +4899,14 @@ code.local-path {
 }
 .pr-tab-meta { font-size: 11px; color: var(--text-muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pr-tab-status { font-size: 11px; color: var(--text-muted); margin-top: 1px; }
-.pr-tab-status.good { color: #3fb950; }
-.pr-tab-status.bad { color: #f85149; }
-.pr-tab-status.unread { color: var(--accent-blue); font-weight: 600; }
-.pr-tab-status.working { color: var(--accent-yellow); }
+.pr-tab-status .good { color: #3fb950; }
+.pr-tab-status .bad { color: #f85149; }
+.pr-tab-status .needs { color: var(--accent-blue); font-weight: 600; }
+.pr-tab-status .working { color: var(--accent-yellow); }
+.pr-group { cursor: pointer; user-select: none; position: sticky; top: 0; background: var(--bg-secondary); z-index: 1; }
+.pr-group:hover { color: var(--text-primary); }
+.pr-caret { display: inline-block; width: 10px; }
+.pr-needs-count { background: var(--accent-blue); color: #fff; border-radius: 8px; padding: 0 6px; margin-right: 6px; font-weight: 600; }
 .pr-tab-label { font-family: Menlo, monospace; font-size: 10.5px; }
 .pr-dot {
   width: 8px;

@@ -190,6 +190,10 @@ pub struct PrReview {
     /// When the PR last changed on GitHub, or when we last heard of activity
     /// on it; the PR list sorts by it.
     pub gh_updated_at: Option<String>,
+    /// Where the session left the PR, from the `PR status:` line the skill
+    /// ends each turn with (needs-you, approved, changes-requested, ...).
+    /// Written only by `on_turn_result`, never by `db_save`.
+    pub session_status: Option<String>,
 }
 
 pub fn run_migrations(conn: &Connection) {
@@ -223,6 +227,7 @@ pub fn run_migrations(conn: &Connection) {
         "ALTER TABLE pr_reviews ADD COLUMN review_decision TEXT",
         "ALTER TABLE pr_reviews ADD COLUMN checks_state TEXT",
         "ALTER TABLE pr_reviews ADD COLUMN gh_updated_at TEXT",
+        "ALTER TABLE pr_reviews ADD COLUMN session_status TEXT",
     ] {
         let _ = conn.execute(sql, []);
     }
@@ -230,7 +235,7 @@ pub fn run_migrations(conn: &Connection) {
 
 const PR_COLUMNS: &str = "repo, number, title, url, author, is_own, is_draft, head_sha, head_ref, base_ref, \
     last_reviewed_sha, session_id, worktree_path, state, added_manually, created_at, updated_at, \
-    watched, review_decision, checks_state, gh_updated_at";
+    watched, review_decision, checks_state, gh_updated_at, session_status";
 
 fn row_to_pr(r: &rusqlite::Row) -> rusqlite::Result<PrReview> {
     Ok(PrReview {
@@ -255,6 +260,7 @@ fn row_to_pr(r: &rusqlite::Row) -> rusqlite::Result<PrReview> {
         review_decision: r.get(18)?,
         checks_state: r.get(19)?,
         gh_updated_at: r.get(20)?,
+        session_status: r.get(21)?,
     })
 }
 
@@ -297,7 +303,7 @@ fn db_save(pr: &mut PrReview) -> Result<(), String> {
     let conn = DB_CONNECTION.lock();
     conn.execute(
         &format!(
-            "INSERT INTO pr_reviews ({}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+            "INSERT INTO pr_reviews ({}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
              ON CONFLICT(repo, number) DO UPDATE SET
                title=excluded.title, url=excluded.url, author=excluded.author, is_own=excluded.is_own,
                is_draft=excluded.is_draft, head_sha=excluded.head_sha, head_ref=excluded.head_ref,
@@ -330,10 +336,46 @@ fn db_save(pr: &mut PrReview) -> Result<(), String> {
             pr.review_decision,
             pr.checks_state,
             pr.gh_updated_at,
+            pr.session_status,
         ],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// The status token from the last `PR status: <token>` line of a turn's
+/// final text, lowercased (`needs-you`, `approved`, ...).
+fn parse_status_line(text: &str) -> Option<String> {
+    text.lines().rev().find_map(|line| {
+        let l = line.trim().trim_matches(|c: char| c == '*' || c == '_' || c == '`').trim();
+        let lower = l.to_lowercase();
+        let rest = lower.strip_prefix("pr status")?;
+        let rest = rest.trim_start_matches(|c: char| c == ':' || c == '*' || c == ' ');
+        let token: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ' ')
+            .collect::<String>()
+            .trim()
+            .replace(' ', "-");
+        (!token.is_empty()).then_some(token)
+    })
+}
+
+/// A turn ended in some session: if it's a PR session, record the status
+/// its final message reports. Called for every session's results.
+pub fn on_turn_result(session_id: &str, result_text: &str) {
+    let Some(status) = parse_status_line(result_text) else { return };
+    let changed = {
+        let conn = DB_CONNECTION.lock();
+        conn.execute(
+            "UPDATE pr_reviews SET session_status = ?1 WHERE session_id = ?2",
+            params![status, session_id],
+        )
+        .unwrap_or(0)
+    };
+    if changed > 0 {
+        notify_changed();
+    }
 }
 
 fn notify_changed() {
@@ -880,6 +922,7 @@ fn record_from(cfg: &PrReviewConfig, repo: &str, gh: &GhPr, existing: Option<PrR
         review_decision: None,
         checks_state: None,
         gh_updated_at: None,
+        session_status: None,
     });
     pr.title = gh.title.clone();
     pr.url = gh.url.clone();
@@ -1966,6 +2009,14 @@ mod tests {
         assert!(!verify_signature("wrong", b"Hello, World!", sig));
         assert!(!verify_signature("It's a Secret to Everybody", b"Hello, World?", sig));
         assert!(!verify_signature("It's a Secret to Everybody", b"Hello, World!", "sha1=abc"));
+    }
+
+    #[test]
+    fn parses_status_lines() {
+        assert_eq!(parse_status_line("Findings...\n\nPR status: needs-you"), Some("needs-you".into()));
+        assert_eq!(parse_status_line("x\n**PR status:** approved\n"), Some("approved".into()));
+        assert_eq!(parse_status_line("PR status: changes requested."), Some("changes-requested".into()));
+        assert_eq!(parse_status_line("no status here"), None);
     }
 
     #[test]
