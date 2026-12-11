@@ -237,8 +237,9 @@ webhook (that needs admin on each), so the app polls:
   drafts replies or fixes, and posts or pushes nothing without James's OK.
 - Settings → PR Reviews holds the intervals and working hours. They live in
   `pr-reviews.json` under `watch`, read and written by `pr_watch_get` /
-  `pr_watch_set`, not AppSettings. Off by default in dev builds, so dev and
-  prod don't both start sessions for the same notification.
+  `pr_watch_set`, not AppSettings. Off by default and turned on per machine:
+  James runs the app on more than one Mac, and every machine that watches
+  would start sessions for the same notification.
 - `POST /api/prs/watch-check` (local token) runs both checks now;
   `{"since_minutes": N}` replays that much notification history.
 

@@ -100,9 +100,10 @@ pub struct WatchConfig {
 impl Default for WatchConfig {
     fn default() -> Self {
         Self {
-            // Off in dev builds: dev and prod would both start sessions for
-            // the same notifications
-            enabled: !cfg!(debug_assertions),
+            // Off until turned on in Settings, per machine: James runs the app
+            // on more than one Mac, and each would start sessions for the same
+            // notifications (dev builds too)
+            enabled: false,
             active_minutes: 2,
             idle_minutes: 15,
             search_minutes: 15,

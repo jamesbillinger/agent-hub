@@ -158,7 +158,8 @@ window `src/pr-window.ts`, skill `~/.claude-work/skills/pr-review/SKILL.md`.
 - James's own PRs in non-owned repos are *watched* by polling (search +
   notifications, `start_watcher` in `pr_review.rs`): a tab at once, a session
   only on activity. Intervals are in Settings → PR Reviews (`watch` in
-  `pr-reviews.json`); off by default in dev builds.
+  `pr-reviews.json`); off by default, turned on per machine (James runs the
+  app on several Macs; only one should watch).
 - Local API (local token): `GET /api/prs`, `POST /api/prs/sync|add|start|ignore|watch-check`.
 
 ## Session Subtitles (Haiku)
