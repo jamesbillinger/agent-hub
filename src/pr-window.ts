@@ -71,7 +71,7 @@ interface PrView {
     detailsUrl?: string; targetUrl?: string;
   }>;
   comments: Array<{ author: GhUser; body: string; createdAt: string; url?: string }>;
-  reviews: Array<{ author: GhUser; body: string; state: string; submittedAt: string }>;
+  reviews: Array<{ id?: string; author: GhUser; body: string; state: string; submittedAt: string }>;
   additions: number;
   deletions: number;
   changedFiles: number;
@@ -88,12 +88,18 @@ interface ReviewThread {
   originalLine: number | null;
   startLine: number | null;
   diffSide: "LEFT" | "RIGHT";
-  comments: { nodes: Array<{ author: GhUser | null; body: string; createdAt: string; url: string }> };
+  comments: { nodes: Array<{ author: GhUser | null; body: string; bodyHTML?: string; createdAt: string; url: string }> };
 }
 interface PrDetails {
   view: PrView;
   threads: ReviewThread[];
   threads_error: string | null;
+  /** GitHub's rendered HTML, whose image/video links are signed and load without a login. */
+  html?: {
+    body?: string | null;
+    comments?: Array<{ url: string; bodyHTML: string }> | null;
+    reviews?: Array<{ id: string; bodyHTML: string }> | null;
+  };
   diff: string | null;
   diff_error: string | null;
 }
@@ -112,6 +118,16 @@ const md = new Marked({ gfm: true, breaks: true });
 function renderMd(text: string | null | undefined): string {
   if (!text || !text.trim()) return `<p class="pr-muted">No description.</p>`;
   return DOMPurify.sanitize(md.parse(text, { async: false }) as string);
+}
+/**
+ * GitHub's own rendering of a body when we have it (images and videos in a
+ * private repo only load from its signed links), else our markdown render.
+ */
+function renderBody(html: string | null | undefined, markdown: string | null | undefined): string {
+  if (html && html.trim()) {
+    return DOMPurify.sanitize(html, { ADD_TAGS: ["video"], ADD_ATTR: ["controls", "playsinline", "muted", "poster"] });
+  }
+  return renderMd(markdown);
 }
 function esc(s: string | null | undefined): string {
   return (s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
@@ -166,6 +182,7 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
         <button id="pr-chat-toggle" title="Show/hide the chat">Chat</button>
       </div>
     </div>
+    <div id="pr-sidebar-resizer" title="Drag to resize"></div>
     <div id="pr-body">
       <div id="pr-pane"></div>
       <div id="pr-divider"></div>
@@ -178,6 +195,25 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
   const paneEl = layout.querySelector<HTMLElement>("#pr-pane")!;
   const startEl = layout.querySelector<HTMLElement>("#pr-start")!;
   const bodyEl = layout.querySelector<HTMLElement>("#pr-body")!;
+
+  // Sidebar width, dragged by its right edge
+  const sidebarEl = layout.querySelector<HTMLElement>("#pr-sidebar")!;
+  const applySidebarWidth = (px: number) => { sidebarEl.style.width = `${Math.round(Math.min(600, Math.max(200, px)))}px`; };
+  applySidebarWidth(parseFloat(localStorage.getItem("pr-sidebar-width") || "280"));
+  layout.querySelector<HTMLElement>("#pr-sidebar-resizer")!.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    const left = sidebarEl.getBoundingClientRect().left;
+    document.body.classList.add("pr-resizing");
+    const move = (ev: MouseEvent) => applySidebarWidth(ev.clientX - left);
+    const up = () => {
+      document.removeEventListener("mousemove", move);
+      document.removeEventListener("mouseup", up);
+      document.body.classList.remove("pr-resizing");
+      localStorage.setItem("pr-sidebar-width", String(sidebarEl.getBoundingClientRect().width));
+    };
+    document.addEventListener("mousemove", move);
+    document.addEventListener("mouseup", up);
+  });
 
   // Pane width, as a fraction of the body
   const applyPaneWidth = (frac: number) => {
@@ -571,7 +607,7 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
     const labels = (v.labels || []).map((l) => `<span class="pr-label">${esc(l.name)}</span>`).join("");
     el.innerHTML = `
       ${labels ? `<div class="pr-labels">${labels}</div>` : ""}
-      <div class="pr-markdown">${renderMd(v.body)}</div>
+      <div class="pr-markdown">${renderBody(d.html?.body, v.body)}</div>
       ${checks.length ? `<h4>Checks</h4><ul class="pr-check-list">${checks.map((c) =>
         `<li class="${c.state}"><span class="pr-check-dot"></span>${c.url ? `<a href="${esc(c.url)}">${esc(c.name)}</a>` : esc(c.name)}</li>`).join("")}</ul>` : ""}`;
   }
@@ -584,7 +620,7 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
       ${where}${state}
       ${t.comments.nodes.map((c) => `<div class="pr-comment">
         <div class="pr-comment-head"><strong>${esc(c.author?.login || "ghost")}</strong> <span class="pr-muted">${ago(c.createdAt)}</span></div>
-        <div class="pr-markdown">${renderMd(c.body)}</div></div>`).join("")}
+        <div class="pr-markdown">${renderBody(c.bodyHTML, c.body)}</div></div>`).join("")}
       ${first ? `<a class="pr-thread-link pr-muted" href="${esc(first.url)}">view on GitHub</a>` : ""}
     </div>`;
   }
@@ -592,16 +628,18 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
   function renderConversation(el: HTMLElement, d: PrDetails) {
     type Item = { at: string; html: string };
     const items: Item[] = [];
+    const commentHtml = new Map((d.html?.comments || []).map((c) => [c.url, c.bodyHTML]));
+    const reviewHtml = new Map((d.html?.reviews || []).map((r) => [r.id, r.bodyHTML]));
     for (const c of d.view.comments) {
       items.push({ at: c.createdAt, html: `<div class="pr-comment pr-card">
         <div class="pr-comment-head"><strong>${esc(c.author?.login)}</strong> <span class="pr-muted">commented ${ago(c.createdAt)}</span></div>
-        <div class="pr-markdown">${renderMd(c.body)}</div></div>` });
+        <div class="pr-markdown">${renderBody(c.url ? commentHtml.get(c.url) : null, c.body)}</div></div>` });
     }
     for (const r of d.view.reviews) {
       const verb = ({ APPROVED: "approved", CHANGES_REQUESTED: "requested changes", COMMENTED: "reviewed", DISMISSED: "review dismissed" } as Record<string, string>)[r.state] || r.state.toLowerCase();
       items.push({ at: r.submittedAt, html: `<div class="pr-comment pr-card pr-review-${r.state.toLowerCase()}">
         <div class="pr-comment-head"><strong>${esc(r.author?.login)}</strong> <span class="pr-muted">${esc(verb)} ${ago(r.submittedAt)}</span></div>
-        ${r.body ? `<div class="pr-markdown">${renderMd(r.body)}</div>` : ""}</div>` });
+        ${r.body ? `<div class="pr-markdown">${renderBody(r.id ? reviewHtml.get(r.id) : null, r.body)}</div>` : ""}</div>` });
     }
     for (const t of d.threads) {
       const at = t.comments.nodes[0]?.createdAt || "";

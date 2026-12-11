@@ -4841,6 +4841,15 @@ code.local-path {
   border-right: 1px solid var(--border-color);
   min-height: 0;
 }
+#pr-sidebar-resizer {
+  flex: none;
+  width: 5px;
+  margin-left: -3px;
+  cursor: col-resize;
+  z-index: 2;
+}
+#pr-sidebar-resizer:hover, body.pr-resizing #pr-sidebar-resizer { background: var(--accent-blue); opacity: 0.5; }
+body.pr-resizing { cursor: col-resize; user-select: none; }
 #pr-sidebar-header {
   display: flex;
   align-items: center;
@@ -5040,6 +5049,8 @@ body.pr-chat-collapsed #pr-pane { flex: 1 1 auto !important; }
 .pr-markdown pre code { background: none; padding: 0; }
 .pr-markdown a, .pr-pane-content a { color: var(--accent-blue); }
 .pr-markdown img { max-width: 100%; }
+.pr-markdown video { max-width: 100%; max-height: 480px; display: block; }
+.pr-markdown details summary svg { width: 16px; height: 16px; vertical-align: middle; }
 .pr-markdown table { border-collapse: collapse; }
 .pr-markdown th, .pr-markdown td { border: 1px solid var(--border-color); padding: 4px 8px; font-size: 12px; }
 .pr-markdown blockquote { border-left: 3px solid var(--border-input); padding-left: 10px; color: var(--text-secondary); }

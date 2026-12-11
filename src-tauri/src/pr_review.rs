@@ -1733,8 +1733,9 @@ const GH_VIEW_FIELDS: &str = "number,title,body,author,state,isDraft,baseRefName
 labels,reviewDecision,statusCheckRollup,comments,reviews,additions,deletions,changedFiles,createdAt,updatedAt,mergeStateStatus";
 
 const THREADS_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){\
-pullRequest(number:$number){reviewThreads(first:100){nodes{id isResolved isOutdated path line originalLine diffSide \
-startLine comments(first:50){nodes{author{login} body createdAt url}}}}}}}";
+pullRequest(number:$number){bodyHTML comments(last:100){nodes{url bodyHTML}} reviews(last:100){nodes{id bodyHTML}} \
+reviewThreads(first:100){nodes{id isResolved isOutdated path line originalLine diffSide \
+startLine comments(first:50){nodes{author{login} body bodyHTML createdAt url}}}}}}}";
 
 /// Diffs bigger than this are not sent to the window (GitHub itself refuses
 /// past 20k lines / 300 files).
@@ -1770,9 +1771,20 @@ pub fn details(repo: &str, number: i64, include_diff: bool) -> Result<serde_json
         )
     });
     let view: serde_json::Value = serde_json::from_str(&view?).map_err(|e| e.to_string())?;
+    // GitHub-rendered HTML of the description, comments and reviews. Its
+    // image and video links are signed (valid a few minutes), unlike the
+    // markdown's github.com/user-attachments links, which need a login.
+    let mut html = serde_json::json!({});
     let (threads, threads_error) = match threads {
         Ok(out) => {
             let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+            if let Some(pr) = v.pointer("/data/repository/pullRequest") {
+                html = serde_json::json!({
+                    "body": pr.get("bodyHTML"),
+                    "comments": pr.pointer("/comments/nodes"),
+                    "reviews": pr.pointer("/reviews/nodes"),
+                });
+            }
             (v.pointer("/data/repository/pullRequest/reviewThreads/nodes").cloned().unwrap_or_default(), None)
         }
         Err(e) => (serde_json::json!([]), Some(e)),
@@ -1789,6 +1801,7 @@ pub fn details(repo: &str, number: i64, include_diff: bool) -> Result<serde_json
         "view": view,
         "threads": threads,
         "threads_error": threads_error,
+        "html": html,
         "diff": diff,
         "diff_error": diff_error,
     }))
