@@ -152,6 +152,8 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
   let diffStyle: "unified" | "split" = (localStorage.getItem("pr-diff-style") as "unified" | "split") || "unified";
   const unread = new Set<string>(JSON.parse(localStorage.getItem("pr-unread") || "[]"));
   const collapsedGroups = new Set<string>(JSON.parse(localStorage.getItem("pr-collapsed-groups") || "[]"));
+  // Share of the sidebar height for My PRs when both panes are open
+  let splitFrac = parseFloat(localStorage.getItem("pr-split") || "0.5") || 0.5;
   const details = new Map<string, { data: PrDetails; at: number }>();
   let diffCleanup: Array<() => void> = [];
   let renderToken = 0;
@@ -335,32 +337,77 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
     // Most recently updated on GitHub first
     const lastUpdated = (p: PrReview) => p.gh_updated_at || p.created_at;
     const list = visiblePrs().sort((a, b) => lastUpdated(b).localeCompare(lastUpdated(a)));
+    // Keep each pane's scroll position across the rebuild
+    const scrolls = new Map<string, number>();
+    tabsEl.querySelectorAll<HTMLElement>(".pr-group-list").forEach((l) => scrolls.set(l.dataset.group || "", l.scrollTop));
     tabsEl.innerHTML = "";
     if (list.length === 0) {
       tabsEl.innerHTML = `<p class="pr-muted pr-tabs-empty">No PRs. Press Sync, or paste a PR link above.</p>`;
+      return;
     }
-    // Two groups, yours and everyone else's, each in update order. Opening a
-    // PR never moves it: only GitHub activity does.
+    // Two panes, yours on top and everyone else's below, each scrolling on
+    // its own and in update order. Opening a PR never moves it: only GitHub
+    // activity does.
     const groups: Array<{ id: string; title: string; items: PrReview[] }> = [
       { id: "mine", title: "My PRs", items: list.filter((p) => p.is_own || p.watched) },
       { id: "others", title: "Others' PRs", items: list.filter((p) => !(p.is_own || p.watched)) },
     ];
-    for (const group of groups) {
-      if (group.items.length === 0) continue;
+    const bothOpen = groups.every((g) => !collapsedGroups.has(g.id));
+    groups.forEach((group, i) => {
       const collapsed = collapsedGroups.has(group.id);
-      const needs = group.items.filter((p) => p.session_status === "needs-you" && p.state !== "ignored").length;
+      const live = group.items.filter((p) => p.state !== "ignored");
+      const needs = live.filter((p) => p.session_status === "needs-you").length;
+      const unseen = live.filter((p) => unread.has(keyOf(p))).length;
+      const pane = document.createElement("div");
+      pane.className = "pr-group-pane" + (collapsed ? " collapsed" : "");
+      if (!collapsed) {
+        const share = bothOpen ? (i === 0 ? splitFrac : 1 - splitFrac) : 1;
+        pane.style.flex = `${share} 1 0`;
+      }
       const header = document.createElement("div");
-      header.className = "pr-section pr-group" + (collapsed ? " collapsed" : "");
-      header.innerHTML = `<span><span class="pr-caret">${collapsed ? "▸" : "▾"}</span> ${group.title}</span>
-        <span>${needs ? `<span class="pr-needs-count" title="Waiting on your answer">${needs}</span>` : ""}<span class="pr-count">${group.items.length}</span></span>`;
+      header.className = "pr-group";
+      header.innerHTML = `<span><span class="pr-caret">${collapsed ? "▸" : "▾"}</span>${group.title}</span>
+        <span class="pr-group-counts">${unseen ? `<span class="pr-unread-count" title="Unread">${unseen}</span>` : ""}${needs ? `<span class="pr-needs-count" title="Waiting on your answer">${needs}</span>` : ""}<span class="pr-count">${group.items.length}</span></span>`;
       header.addEventListener("click", () => {
         if (collapsedGroups.has(group.id)) collapsedGroups.delete(group.id);
         else collapsedGroups.add(group.id);
         localStorage.setItem("pr-collapsed-groups", JSON.stringify([...collapsedGroups]));
         renderTabs();
       });
-      tabsEl.appendChild(header);
-      if (collapsed) continue;
+      pane.appendChild(header);
+      if (i === 1 && bothOpen) {
+        // Drag the boundary between the panes
+        const grip = document.createElement("div");
+        grip.className = "pr-group-grip";
+        grip.title = "Drag to resize";
+        grip.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          const rect = tabsEl.getBoundingClientRect();
+          document.body.classList.add("pr-resizing-v");
+          const move = (ev: MouseEvent) => {
+            splitFrac = Math.min(0.85, Math.max(0.15, (ev.clientY - rect.top) / rect.height));
+            const panes = tabsEl.querySelectorAll<HTMLElement>(".pr-group-pane");
+            panes[0].style.flex = `${splitFrac} 1 0`;
+            panes[1].style.flex = `${1 - splitFrac} 1 0`;
+          };
+          const up = () => {
+            document.removeEventListener("mousemove", move);
+            document.removeEventListener("mouseup", up);
+            document.body.classList.remove("pr-resizing-v");
+            localStorage.setItem("pr-split", String(splitFrac));
+          };
+          document.addEventListener("mousemove", move);
+          document.addEventListener("mouseup", up);
+        });
+        pane.prepend(grip);
+      }
+      tabsEl.appendChild(pane);
+      if (collapsed) return;
+      const listEl = document.createElement("div");
+      listEl.className = "pr-group-list";
+      listEl.dataset.group = group.id;
+      pane.appendChild(listEl);
+      if (group.items.length === 0) listEl.innerHTML = `<p class="pr-muted pr-tabs-empty">None.</p>`;
       for (const pr of group.items) {
         const key = keyOf(pr);
         const status = tabStatus(pr);
@@ -382,9 +429,10 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
           e.preventDefault();
           showTabMenu(pr, e.clientX, e.clientY);
         });
-        tabsEl.appendChild(tab);
+        listEl.appendChild(tab);
       }
-    }
+      listEl.scrollTop = scrolls.get(group.id) || 0;
+    });
   }
 
   /**
