@@ -1363,6 +1363,10 @@ fn deliver_events(repo: &str, number: i64, events: &[String]) -> Result<(), Stri
 // his notifications (one call across every repo) say when someone comments
 // or reviews. A watched PR has a tab from the start, but its session only
 // starts when something happens on it.
+//
+// The same notifications bring review requests: a PR outside the owned repos
+// that asks James by name (not via a team) is admitted and its review starts
+// at once, like an owned repo's PR. Its later activity comes the same way.
 
 #[derive(Debug, Default, Serialize)]
 pub struct WatchReport {
@@ -1521,6 +1525,7 @@ fn upsert_watched(cfg: &PrReviewConfig, w: &WatchedPr) -> Result<bool, String> {
 
 /// Find James's open PRs outside the owned repos; add new ones, refresh the
 /// rest, and close the watched ones that were merged, closed or turned draft.
+/// Also closes the PRs he reviews outside the owned repos once they close.
 pub fn watch_search(cfg: &PrReviewConfig) -> Result<WatchReport, String> {
     let mut report = WatchReport::default();
     let mut found: Vec<WatchedPr> = Vec::new();
@@ -1544,6 +1549,21 @@ pub fn watch_search(cfg: &PrReviewConfig) -> Result<WatchReport, String> {
         // the search index can lag a fresh PR.
         match fetch_pr(cfg, &pr.repo, pr.number) {
             Ok(gh) if gh.state == "OPEN" && !gh.is_draft => {}
+            Ok(_) => {
+                let label = format!("{}#{}", pr.repo, pr.number);
+                match teardown(cfg, pr, "closed") {
+                    Ok(_) => report.closed.push(label),
+                    Err(e) => report.errors.push(format!("{}: {}", label, e)),
+                }
+            }
+            Err(e) => report.errors.push(e),
+        }
+    }
+    // PRs James reviews outside the owned repos (review requests, manual
+    // adds): no webhook says they closed, and a merge may not notify him
+    for pr in db_list(false).into_iter().filter(|p| !p.watched && routed_by_notifications(cfg, p)) {
+        match fetch_pr(cfg, &pr.repo, pr.number) {
+            Ok(gh) if gh.state == "OPEN" => {}
             Ok(_) => {
                 let label = format!("{}#{}", pr.repo, pr.number);
                 match teardown(cfg, pr, "closed") {
@@ -1593,7 +1613,38 @@ fn describe_notification(cfg: &PrReviewConfig, repo: &str, n: &serde_json::Value
     ))
 }
 
-/// One pass over James's notifications: route activity on watched PRs.
+/// A tracked PR that hears about itself through notifications: everything
+/// outside the owned repos (those get the webhook).
+fn routed_by_notifications(cfg: &PrReviewConfig, pr: &PrReview) -> bool {
+    (pr.state == "new" || pr.state == "active") && (pr.watched || !is_owned(cfg, &pr.repo))
+}
+
+/// James was asked to review a PR outside the owned repos: admit it and start
+/// the review, as an owned repo's PR would be. Only when he was asked by name
+/// (not through a team) and is still among the requested reviewers.
+fn admit_review_request(cfg: &PrReviewConfig, repo: &str, number: i64, account: &str, token: &str) -> Result<bool, String> {
+    if db_get(repo, number).is_some_and(|p| p.state != "closed") {
+        return Ok(false); // tracked already, or ignored
+    }
+    let url = format!("repos/{}/pulls/{}", repo, number);
+    let raw = gh(&["api", &url, "-q", ".requested_reviewers[].login"], Some(token))?;
+    let me = normalize_login(account);
+    if !raw.lines().any(|l| normalize_login(l) == me) {
+        return Ok(false);
+    }
+    let out = gh(&["pr", "view", &number.to_string(), "-R", repo, "--json", GH_PR_FIELDS], Some(token))?;
+    let gh_pr: GhPr = serde_json::from_str(&out).map_err(|e| format!("gh pr view {}#{}: {}", repo, number, e))?;
+    let author = normalize_login(&gh_pr.author.login);
+    if gh_pr.state != "OPEN" || gh_pr.is_draft || cfg.ignored_authors.iter().any(|a| normalize_login(a) == author) {
+        return Ok(false);
+    }
+    println!("[pr-watch] {}#{}: review requested, starting review", repo, number);
+    // `manual`: a repo that isn't owned is otherwise skipped
+    Ok(upsert_open_pr(cfg, repo, &gh_pr, true, true)?.is_some())
+}
+
+/// One pass over James's notifications: admit PRs he's asked to review, and
+/// route activity on the tracked PRs outside the owned repos.
 fn check_notifications(cfg: &PrReviewConfig) -> Result<(), String> {
     let started = chrono::Utc::now();
     let since = WATCH.lock().since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -1608,6 +1659,7 @@ fn check_notifications(cfg: &PrReviewConfig) -> Result<(), String> {
             }
             let id = n.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let updated = n.get("updated_at").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let reason = n.get("reason").and_then(|v| v.as_str()).unwrap_or("");
             let Some(repo) = n.pointer("/repository/full_name").and_then(|v| v.as_str()) else { continue };
             let Some(number) = n
                 .pointer("/subject/url")
@@ -1617,9 +1669,11 @@ fn check_notifications(cfg: &PrReviewConfig) -> Result<(), String> {
             else {
                 continue;
             };
-            let Some(pr) = db_get(repo, number).filter(|p| p.watched && (p.state == "new" || p.state == "active")) else {
+            let tracked = db_get(repo, number).filter(|p| routed_by_notifications(cfg, p));
+            let new_request = tracked.is_none() && reason == "review_requested" && !is_owned(cfg, repo);
+            if tracked.is_none() && !new_request {
                 continue;
-            };
+            }
             {
                 let mut st = WATCH.lock();
                 if st.seen.get(&id) == Some(&updated) {
@@ -1630,7 +1684,28 @@ fn check_notifications(cfg: &PrReviewConfig) -> Result<(), String> {
                 }
                 st.seen.insert(id, updated);
             }
-            if n.get("reason").and_then(|v| v.as_str()) == Some("state_change") {
+            let Some(pr) = tracked else {
+                if let Err(e) = admit_review_request(cfg, repo, number, &account, &token) {
+                    eprintln!("[pr-watch] {}#{}: review request: {}", repo, number, e);
+                }
+                continue;
+            };
+            let mut pr = pr;
+            if !pr.watched {
+                // A PR James reviews: no webhook to report pushes or closing
+                match fetch_pr(cfg, &pr.repo, pr.number) {
+                    Ok(gh) if gh.state != "OPEN" => {
+                        teardown(cfg, pr, "closed")?;
+                        continue;
+                    }
+                    Ok(gh) => {
+                        if gh.head_ref_oid != pr.head_sha {
+                            pr = on_push(cfg, pr, &gh.head_ref_oid)?;
+                        }
+                    }
+                    Err(e) => eprintln!("[pr-watch] {}#{}: {}", pr.repo, pr.number, e),
+                }
+            } else if reason == "state_change" {
                 // Merged or closed: the next search would catch it, but don't wait
                 if let Ok(gh) = fetch_pr(cfg, &pr.repo, pr.number) {
                     if gh.state != "OPEN" {

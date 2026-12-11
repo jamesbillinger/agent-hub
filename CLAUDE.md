@@ -160,6 +160,9 @@ window `src/pr-window.ts`, skill `~/.claude-work/skills/pr-review/SKILL.md`.
   only on activity. Intervals are in Settings → PR Reviews (`watch` in
   `pr-reviews.json`); off by default, turned on per machine (James runs the
   app on several Macs; only one should watch).
+- The same notifications admit PRs outside the owned repos that request
+  James's review by name (`admit_review_request`): the review starts at once,
+  like an owned repo's PR, and later activity arrives by notification.
 - Local API (local token): `GET /api/prs`, `POST /api/prs/sync|add|start|ignore|watch-check`.
 
 ## Session Subtitles (Haiku)

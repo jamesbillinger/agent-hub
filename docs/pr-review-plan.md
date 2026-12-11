@@ -248,6 +248,26 @@ started sessions for the only two with activity. payments-ibm-i-service#120
 found a merge conflict with main and proposed a fix without pushing it.
 provision#591 saw the approval and checked whether it still merges cleanly.
 
+## Review requests in other repos (2026-12-11)
+
+The same notifications pass picks up PRs that ask James for a review outside
+the owned repos (owned repos admit every PR anyway). No webhook, no search:
+
+- A `reason: "review_requested"` notification on an untracked (or closed)
+  PR fetches `requested_reviewers`; only when his login is there by name
+  (not just a team he's on) and the PR is open, not draft and not by an
+  ignored author is it admitted (`admit_review_request`), and its review
+  starts at once in mode `review`, like an owned repo's PR. Ignored PRs stay
+  ignored.
+- From then on it is routed like a watched PR: its notifications queue
+  `[PR event]`s, each first refreshing the PR (`fetch_pr`) so a push moves
+  the worktree (`on_push`) and a close tears it down. The watch search pass
+  also checks every such PR (and any manual add outside the owned repos) and
+  closes the ones no longer open, since a merge may not notify him.
+- Requests from before the watcher was on never arrive (notifications are
+  read from `since`), so old stale requests don't flood in.
+- Needs `watch.enabled`, like the rest of the polling.
+
 ## Rollout of the webhook
 
 `scripts/github-webhooks.sh` adds or updates the hook on each owned repo:
