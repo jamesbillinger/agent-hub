@@ -614,8 +614,8 @@ struct AppSettings {
     #[serde(default = "default_true")]
     prompt_suggestions_enabled: bool,
     /// Compact an idle chat session just before its 1h prompt cache lapses,
-    /// when its context is at least `idle_compact_min_tokens`. Read only by
-    /// the frontend; kept here so it round-trips through save_app_settings.
+    /// when its context is at least `idle_compact_min_tokens`. Read by the
+    /// backend's cache sweeper (`sweep_caches`).
     #[serde(default = "default_true")]
     idle_compact_enabled: bool,
     #[serde(default = "default_idle_compact_min_tokens")]
@@ -1400,6 +1400,184 @@ fn update_session_cache_state(
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Record context size and cache expiry from a top-level assistant line.
+/// The frontend records the same thing, but its webview stops running while
+/// the window can't be seen (displays off), and the cache sweeper below must
+/// not act on a stale expiry.
+#[cfg(not(target_os = "ios"))]
+fn record_cache_state_from_line(session_id: &str, line: &str) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return };
+    if v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
+        return; // a subagent's turn, not the session's context
+    }
+    let Some(u) = v.pointer("/message/usage") else { return };
+    let n = |k: &str| u.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
+    let ctx = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
+    if ctx <= 0 {
+        return;
+    }
+    let c = |k: &str| u.pointer(&format!("/cache_creation/{}", k)).and_then(|x| x.as_i64()).unwrap_or(0);
+    let ttl = if c("ephemeral_1h_input_tokens") > 0 {
+        3600
+    } else if c("ephemeral_5m_input_tokens") > 0 {
+        300
+    } else {
+        let conn = DB_CONNECTION.lock();
+        conn.query_row("SELECT cache_ttl_secs FROM sessions WHERE id = ?1", params![session_id], |r| r.get::<_, Option<i64>>(0))
+            .ok()
+            .flatten()
+            .unwrap_or(300)
+    };
+    if let Err(e) = update_session_cache_state(session_id.to_string(), ctx, ttl) {
+        eprintln!("[cache] recording state for {}: {}", session_id, e);
+    }
+}
+
+// Cache sweeper: keepalive pings and idle compaction, run here rather than in
+// the webview. macOS stops a webview's timers while its window can't be seen,
+// so when the displays turned off (the Mac itself awake) the frontend's sweep
+// never ran and every idle session's cache lapsed uncompacted.
+
+/// Ping an armed session when its cache is this close to lapsing (either side).
+#[cfg(not(target_os = "ios"))]
+const KEEPALIVE_LEAD_SECS: i64 = 6 * 60;
+/// Compacting must start while the cache is still warm: the summary call then
+/// reads the context at cache-read price, and a returning turn only caches the
+/// small summary. Once the cache has lapsed there is no point.
+#[cfg(not(target_os = "ios"))]
+const IDLE_COMPACT_LEAD_SECS: i64 = 4 * 60;
+#[cfg(not(target_os = "ios"))]
+const IDLE_COMPACT_INSTRUCTIONS: &str = "This session went idle and is being compacted automatically before its prompt cache expires. \
+Keep the current task and its status, decisions made, open questions, and exact file paths, \
+commands, branch names and identifiers needed to pick the work back up.";
+
+#[cfg(not(target_os = "ios"))]
+fn user_message_line(text: &str) -> String {
+    serde_json::json!({ "type": "user", "message": { "role": "user", "content": text } }).to_string() + "\n"
+}
+
+#[cfg(not(target_os = "ios"))]
+fn start_cache_sweeper() {
+    std::thread::spawn(|| {
+        // Session id -> the cache expiry an idle compact was already tried
+        // against: one attempt per expiry, so a failure isn't retried every
+        // pass and a compacted session (its next turn sets a new expiry) can't loop
+        let mut compact_tried: HashMap<String, String> = HashMap::new();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            if let Err(e) = sweep_caches(&mut compact_tried) {
+                eprintln!("[cache] sweep: {}", e);
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "ios"))]
+fn sweep_caches(compact_tried: &mut HashMap<String, String>) -> Result<(), String> {
+    let settings = load_app_settings().unwrap_or_default();
+    let min_tokens = if settings.idle_compact_min_tokens > 0 { settings.idle_compact_min_tokens } else { default_idle_compact_min_tokens() };
+    let now = chrono::Utc::now();
+    for s in load_sessions()? {
+        if s.agent_type != "claude-json" {
+            continue;
+        }
+        let Some(expiry) = s.cache_expires_at.as_deref().and_then(|e| chrono::DateTime::parse_from_rfc3339(e).ok()) else { continue };
+        let secs_left = (expiry.with_timezone(&chrono::Utc) - now).num_seconds();
+        if TURN_STATE.lock().get(&s.id).is_some_and(|t| t.busy) {
+            continue;
+        }
+        let armed = s
+            .keepalive_until
+            .as_deref()
+            .and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok())
+            .is_some_and(|u| u.with_timezone(&chrono::Utc) > now);
+
+        if armed {
+            if secs_left.abs() > KEEPALIVE_LEAD_SECS {
+                continue;
+            }
+            let ping = "(Automated keepalive from Agent Hub — no task attached. \
+                        Reply with exactly OK. Do not use tools or take any action.)";
+            match write_to_process(s.id.clone(), user_message_line(ping)) {
+                Ok(()) => emit_cache_sweep(&s.id, "keepalive", serde_json::json!({})),
+                Err(_) => {
+                    // No process: nothing we send can keep this cache warm, so
+                    // disarm rather than sit behind an "armed" chip doing nothing
+                    let _ = set_session_keepalive(s.id.clone(), None);
+                    emit_cache_sweep(&s.id, "keepalive-off", serde_json::json!({ "name": s.name }));
+                }
+            }
+            continue;
+        }
+
+        // Idle compaction: only 1h caches (on a 5m TTL it would fire after
+        // every short pause), only big contexts, and a minute of slack for
+        // the sweep interval and a process start
+        if !settings.idle_compact_enabled || s.cache_ttl_secs != Some(3600) {
+            continue;
+        }
+        let ctx = s.context_tokens.unwrap_or(0);
+        if (ctx as u64) < min_tokens || secs_left > IDLE_COMPACT_LEAD_SECS || secs_left < 60 {
+            continue;
+        }
+        let expiry_key = s.cache_expires_at.clone().unwrap_or_default();
+        if compact_tried.get(&s.id) == Some(&expiry_key) {
+            continue;
+        }
+        compact_tried.insert(s.id.clone(), expiry_key);
+
+        let line = user_message_line(&format!("/compact {}", IDLE_COMPACT_INSTRUCTIONS));
+        let sent = match write_to_process(s.id.clone(), line.clone()) {
+            Ok(()) => Ok(()),
+            // No process - usually the app restarted (an update) after the last
+            // turn. Resuming reads the same prefix, so the compact still hits
+            // the warm cache.
+            Err(_) if s.claude_session_id.is_some() => resume_for_sweep(&s).and_then(|()| write_to_process(s.id.clone(), line)),
+            Err(e) => Err(e),
+        };
+        match sent {
+            Ok(()) => {
+                println!("[cache] idle compact: {} ({} tokens)", s.name, ctx);
+                emit_cache_sweep(&s.id, "compact", serde_json::json!({ "tokens": ctx, "expires_at": s.cache_expires_at }));
+            }
+            Err(e) => eprintln!("[cache] idle compact for {}: {}", s.name, e),
+        }
+    }
+    Ok(())
+}
+
+/// Start a stopped chat session's process with --resume, as a typed message would.
+#[cfg(not(target_os = "ios"))]
+fn resume_for_sweep(s: &SessionData) -> Result<(), String> {
+    let app = APP_HANDLE.lock().clone().ok_or("App not initialized")?;
+    let env = pr_review::session_env(&s.id, s.env_vars.clone());
+    spawn_json_process(
+        app.clone(),
+        s.id.clone(),
+        s.command.clone(),
+        Some(s.working_dir.clone()),
+        s.claude_session_id.clone(),
+        Some(true),
+        env,
+    )?;
+    // Marks it running without switching to it (not remote-session-started,
+    // which takes over the view and announces a mobile start)
+    let _ = app.emit("pr-session-started", s.id.clone());
+    // Same settle time the PR sessions give a fresh process before writing
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    Ok(())
+}
+
+/// Tell the frontend what the sweeper did, so the chat shows it.
+#[cfg(not(target_os = "ios"))]
+fn emit_cache_sweep(session_id: &str, kind: &str, mut extra: serde_json::Value) {
+    extra["session_id"] = serde_json::json!(session_id);
+    extra["kind"] = serde_json::json!(kind);
+    if let Some(app) = APP_HANDLE.lock().clone() {
+        let _ = app.emit("cache-sweep", extra);
+    }
 }
 
 /// Forget a session's recorded size and cache expiry — used by /reset, which
@@ -2911,6 +3089,7 @@ fn spawn_json_process(
                             "assistant" => {
                                 TURN_STATE.lock().entry(session_id_stdout.clone()).or_default().busy = true;
                                 broadcast_processing_status(&session_id_stdout, true);
+                                record_cache_state_from_line(&session_id_stdout, &line);
                             }
                             "result" => {
                                 {
@@ -6541,6 +6720,9 @@ fn setup_app(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     // Poll GitHub for James's own PRs in repos without our webhook
     pr_review::start_watcher();
+
+    // Keepalive pings and idle compaction (not in the webview: see the sweeper)
+    start_cache_sweeper();
 
     // Clean up orphaned processes from previous app instance
     // We can't reattach to them (no stdin/stdout handles), so kill them

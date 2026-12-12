@@ -735,6 +735,19 @@ fn ensure_running(cfg: &PrReviewConfig, pr: &PrReview, session_id: &str, worktre
     Ok(())
 }
 
+/// A session's env vars for a process start from outside this module: a PR
+/// session also gets GH_TOKEN for its owner's account, as `ensure_running` gives it.
+pub fn session_env(session_id: &str, env_vars: Option<String>) -> Option<String> {
+    let Some(pr) = db_find_by_session(session_id) else { return env_vars };
+    let Some(token) = token_for(&load_config(), &pr.repo) else { return env_vars };
+    let mut env: serde_json::Map<String, serde_json::Value> = env_vars
+        .as_deref()
+        .and_then(|e| serde_json::from_str(e).ok())
+        .unwrap_or_default();
+    env.insert("GH_TOKEN".into(), serde_json::json!(token));
+    Some(serde_json::Value::Object(env).to_string())
+}
+
 fn send_to_session(session_id: &str, text: &str) -> Result<(), String> {
     let msg = serde_json::json!({
         "type": "user",

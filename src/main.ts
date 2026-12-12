@@ -1412,9 +1412,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupLinkHandling();
   setupLocalPaths();
 
-  // Keepalive sweep. Cheap: it exits immediately unless a session is armed and
-  // genuinely near expiry.
-  if (!isPopout) window.setInterval(() => { void sweepKeepalive(); void sweepIdleCompact(); }, 60_000);
+  // Keepalive pings and idle compaction run in the backend (`sweep_caches`):
+  // macOS stops this webview's timers while its window can't be seen, which is
+  // exactly when sessions sit idle. It reports what it did as "cache-sweep".
 
   // Event delegation for diff expand buttons and clickable paths (dynamically added)
   // Use chat-container since chat-messages elements are created dynamically per session
@@ -2075,8 +2075,41 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  // A PR review session was started by the backend (Sync, webhook, Add PR).
-  // Like remote-session-started, but it must not steal the main view.
+  // The backend's cache sweeper acted on a session (see sweep_caches). It writes
+  // straight to the process, so mark it here: a keepalive "OK" or a compaction
+  // would otherwise appear with no prompt above it.
+  await listen<{ session_id: string; kind: string; tokens?: number; expires_at?: string; name?: string }>("cache-sweep", async (event) => {
+    if (isPopout) return;
+    const { session_id: sid, kind } = event.payload;
+    const session = sessions.get(sid);
+    if (!session) return;
+    if (kind === "keepalive-off") {
+      session.keepaliveUntil = undefined;
+      renderSessionList();
+      showToast(`Keepalive off for "${session.name}" — session isn't running`);
+      return;
+    }
+    if (kind === "keepalive") {
+      addChatMessage(sid, { type: "system", result: `--- Cache keepalive ping (${new Date().toLocaleTimeString()}) ---` });
+      return;
+    }
+    if (kind === "compact") {
+      const expiry = event.payload.expires_at ? new Date(event.payload.expires_at).toLocaleTimeString() : "soon";
+      addChatMessage(sid, {
+        type: "system",
+        result: `--- Idle compact: ${Math.round((event.payload.tokens || 0) / 1000)}k tokens, cache expires ${expiry} ---`,
+      });
+      const chat = chatSessions.get(sid);
+      if (chat) {
+        chat.isProcessing = true;
+        updateSessionActivityIndicator(sid, true);
+      }
+    }
+  });
+
+  // A session was started by the backend without being asked from here: a PR
+  // review (Sync, webhook, Add PR) or an idle compact resuming a stopped
+  // session. Like remote-session-started, but it must not steal the main view.
   await listen<string>("pr-session-started", async (event) => {
     // Usually lands while remote-session-created is still loading the row
     const session = await adoptSessionFromDb(event.payload);
@@ -8628,11 +8661,6 @@ function cacheTtlFromUsage(
   return previous || 300;
 }
 
-// Keepalive: fire a ping when the cache is this close to lapsing. Wide enough to
-// absorb a slow turn and the 60s sweep interval, narrow enough that a session
-// being used normally never pings — a real turn refreshes the cache and pushes
-// the expiry back out of this window on its own.
-const KEEPALIVE_LEAD_MS = 6 * 60 * 1000;
 
 /** True when keepalive is armed and hasn't expired. */
 function keepaliveArmed(session: Session | undefined): boolean {
@@ -8641,133 +8669,12 @@ function keepaliveArmed(session: Session | undefined): boolean {
   return isFinite(until) && until > Date.now();
 }
 
-/**
- * Keep armed sessions' caches warm.
- *
- * A ping is a real turn — Agent Hub talks to the CLI over stream-json and can't
- * issue the cheap prefill-only request the API offers — so it costs a full
- * context read. That's the whole reason arming is time-bounded and this only
- * fires inside KEEPALIVE_LEAD_MS of actual expiry.
- */
-async function sweepKeepalive(): Promise<void> {
-  for (const session of sessions.values()) {
-    if (!keepaliveArmed(session)) continue;
-
-    // Deliberately not gated on session.isRunning: loadSavedSessions hardcodes
-    // that to false, so after a webview reload the frontend believes nothing is
-    // running even while the backend still holds live processes, and keepalive
-    // would silently never fire. write_to_process is the authority — it errors
-    // if there's no process, and never starts one, so attempting is safe.
-    const cs = chatSessions.get(session.id);
-    if (cs?.isProcessing) continue;
-
-    const expiry = session.cacheExpiresAt ? Date.parse(session.cacheExpiresAt) : NaN;
-    if (!isFinite(expiry)) continue;
-    const msLeft = expiry - Date.now();
-    if (msLeft > KEEPALIVE_LEAD_MS || msLeft < -KEEPALIVE_LEAD_MS) continue;
-
-    const ping =
-      "(Automated keepalive from Agent Hub — no task attached. " +
-      "Reply with exactly OK. Do not use tools or take any action.)";
-    try {
-      await invoke("write_to_process", {
-        sessionId: session.id,
-        data: JSON.stringify({ type: "user", message: { role: "user", content: ping } }) + "\n",
-      });
-      // The ping itself is written straight to the process and never rendered,
-      // so without this the model's "OK" appears out of nowhere with no prompt
-      // above it. Mark it instead of showing the ping, which would be noise.
-      addChatMessage(session.id, {
-        type: "system",
-        result: `--- Cache keepalive ping (${new Date().toLocaleTimeString()}) ---`,
-      });
-    } catch (err) {
-      // No process to write to. Nothing we send can keep this cache warm, so
-      // disarm rather than retry every minute behind an "armed" chip that is
-      // quietly doing nothing.
-      console.error("Keepalive ping failed, disarming:", err);
-      await setKeepalive(session.id, null);
-      showToast(`Keepalive off for "${session.name}" — session isn't running`);
-    }
-  }
-}
-
-// Idle compaction. Compacting must start while the cache is still warm: the
-// summary call then reads the big context at cache-read price, and a returning
-// turn only has to cache the small summary instead of re-writing the whole
-// context. Once the cache has lapsed, compacting costs as much as continuing,
-// so there is no point firing late.
-const IDLE_COMPACT_LEAD_MS = 4 * 60 * 1000;
-// Break-even, with a 1h cache write at 2x input and output at 5x: compacting a
+// Idle compaction's default threshold; the backend sweeper applies it. Break-
+// even, with a 1h cache write at 2x input and output at 5x: compacting a
 // context of C costs ~0.1C (cache read) plus ~40k input-equivalent for the
 // summary, and saves ~2C if the session is ever continued. At 150k that pays
 // off once roughly one idle compaction in five is followed by a real turn.
 const IDLE_COMPACT_DEFAULT_MIN_TOKENS = 150_000;
-const IDLE_COMPACT_INSTRUCTIONS =
-  "This session went idle and is being compacted automatically before its prompt cache expires. " +
-  "Keep the current task and its status, decisions made, open questions, and exact file paths, " +
-  "commands, branch names and identifiers needed to pick the work back up.";
-/** Session id -> the cache expiry an idle compact was already tried against. */
-const idleCompactTried: Map<string, string> = new Map();
-
-/**
- * Compact large idle sessions just before their 1h cache lapses.
- *
- * Only 1h-TTL sessions: on a 5m TTL this would fire after every short pause.
- * One attempt per cache expiry, so a failure isn't retried every minute and a
- * compacted session (its next turn sets a new expiry) can't loop.
- */
-async function sweepIdleCompact(): Promise<void> {
-  if (appSettings.idle_compact_enabled === false) return;
-  const minTokens = appSettings.idle_compact_min_tokens || IDLE_COMPACT_DEFAULT_MIN_TOKENS;
-  for (const session of sessions.values()) {
-    if (!isJsonAgent(session.agentType)) continue;
-    if (keepaliveArmed(session)) continue;
-    if (session.cacheTtlSecs !== 3600) continue;
-    if (!session.contextTokens || session.contextTokens < minTokens) continue;
-    if (!session.cacheExpiresAt) continue;
-    const expiry = Date.parse(session.cacheExpiresAt);
-    if (!isFinite(expiry)) continue;
-    const msLeft = expiry - Date.now();
-    // Leave a minute of slack for the 60s sweep interval and process startup.
-    if (msLeft > IDLE_COMPACT_LEAD_MS || msLeft < 60_000) continue;
-    if (idleCompactTried.get(session.id) === session.cacheExpiresAt) continue;
-    const cs = chatSessions.get(session.id);
-    if (cs?.isProcessing) continue;
-    idleCompactTried.set(session.id, session.cacheExpiresAt);
-
-    const data =
-      JSON.stringify({ type: "user", message: { role: "user", content: `/compact ${IDLE_COMPACT_INSTRUCTIONS}` } }) + "\n";
-    try {
-      // Not gated on isRunning (stale after a webview reload): write_to_process
-      // is the authority on whether a process is live.
-      try {
-        await invoke("write_to_process", { sessionId: session.id, data });
-      } catch (err) {
-        // No process - usually because the app restarted (an update, say) after
-        // the last turn. Resuming reads the same prefix, so the compact still
-        // hits the warm cache; this is the same restart a typed message does.
-        if (!String(err).includes("Process not found") || !session.claudeSessionId) throw err;
-        session.isRunning = false;
-        session.hasBeenStarted = true;
-        if (!chatSessions.has(session.id)) await initializeChatView(session);
-        await startJsonProcess(session);
-        await invoke("write_to_process", { sessionId: session.id, data });
-      }
-      addChatMessage(session.id, {
-        type: "system",
-        result: `--- Idle compact: ${Math.round(session.contextTokens / 1000)}k tokens, cache expires ${new Date(expiry).toLocaleTimeString()} ---`,
-      });
-      const chat = chatSessions.get(session.id);
-      if (chat) {
-        chat.isProcessing = true;
-        updateSessionActivityIndicator(session.id, true);
-      }
-    } catch (err) {
-      console.error(`Idle compact failed for "${session.name}":`, err);
-    }
-  }
-}
 
 /**
  * Forget a session's recorded size and cache state. Both reset paths need this:
