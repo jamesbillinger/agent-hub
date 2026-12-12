@@ -1435,7 +1435,7 @@ struct WatchedPr {
     checks_state: Option<String>,
 }
 
-/// James's open, non-draft PRs as `account`, across every repo.
+/// James's open PRs (drafts too) as `account`, across every repo.
 fn search_my_prs(account: &str) -> Result<Vec<WatchedPr>, String> {
     let token = account_token(account).ok_or_else(|| format!("no gh token for {}", account))?;
     let mut out = Vec::new();
@@ -1445,7 +1445,7 @@ fn search_my_prs(account: &str) -> Result<Vec<WatchedPr>, String> {
         let mut args = vec![
             "api".to_string(), "graphql".into(),
             "-f".into(), format!("query={}", WATCH_SEARCH_QUERY),
-            q, "q=is:pr is:open author:@me draft:false archived:false".into(),
+            q, "q=is:pr is:open author:@me archived:false".into(),
         ];
         if let Some(a) = &after {
             args.push("-f".into());
@@ -1524,7 +1524,8 @@ fn upsert_watched(cfg: &PrReviewConfig, w: &WatchedPr) -> Result<bool, String> {
 }
 
 /// Find James's open PRs outside the owned repos; add new ones, refresh the
-/// rest, and close the watched ones that were merged, closed or turned draft.
+/// rest, and close the watched ones that were merged or closed. Drafts count:
+/// he wants his draft PRs listed too, as owned repos list them.
 /// Also closes the PRs he reviews outside the owned repos once they close.
 pub fn watch_search(cfg: &PrReviewConfig) -> Result<WatchReport, String> {
     let mut report = WatchReport::default();
@@ -1533,7 +1534,7 @@ pub fn watch_search(cfg: &PrReviewConfig) -> Result<WatchReport, String> {
         found.extend(search_my_prs(&account)?);
     }
     let mut open: HashSet<(String, i64)> = HashSet::new();
-    for w in found.iter().filter(|w| !is_owned(cfg, &w.repo) && !w.gh.is_draft) {
+    for w in found.iter().filter(|w| !is_owned(cfg, &w.repo)) {
         open.insert((w.repo.to_lowercase(), w.gh.number));
         match upsert_watched(cfg, w) {
             Ok(true) => report.added.push(format!("{}#{}", w.repo, w.gh.number)),
@@ -1545,10 +1546,10 @@ pub fn watch_search(cfg: &PrReviewConfig) -> Result<WatchReport, String> {
         if open.contains(&(pr.repo.to_lowercase(), pr.number)) {
             continue;
         }
-        // Not in the search: merged, closed or back to draft. Confirm first,
-        // the search index can lag a fresh PR.
+        // Not in the search: merged or closed. Confirm first, the search
+        // index can lag a fresh PR.
         match fetch_pr(cfg, &pr.repo, pr.number) {
-            Ok(gh) if gh.state == "OPEN" && !gh.is_draft => {}
+            Ok(gh) if gh.state == "OPEN" => {}
             Ok(_) => {
                 let label = format!("{}#{}", pr.repo, pr.number);
                 match teardown(cfg, pr, "closed") {

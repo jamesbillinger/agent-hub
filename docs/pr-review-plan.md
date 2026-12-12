@@ -209,11 +209,11 @@ Rules (to be filled in from James's existing review guidelines; see open questio
 James babysits his own PRs in repos other teams own. Those repos have no
 webhook (that needs admin on each), so the app polls:
 
-- **Search** (GraphQL `is:pr is:open author:@me draft:false archived:false`,
-  one query per configured gh account): adds his non-draft PRs outside the
-  owned repos as `watched` rows, refreshes their review decision and checks,
-  and closes the ones merged, closed or turned back to draft (confirmed with
-  `gh pr view` first). Checks turning red queue an event. Runs every
+- **Search** (GraphQL `is:pr is:open author:@me archived:false`, one query
+  per configured gh account): adds his PRs outside the owned repos, drafts
+  included (since 2026-12-12, matching owned repos), as `watched` rows,
+  refreshes their review decision and checks, and closes the ones merged or
+  closed (confirmed with `gh pr view` first). Checks turning red queue an event. Runs every
   `search_minutes`, on Sync, and when the PR window gains focus.
 - **Notifications** (`GET /notifications?all=true&participating=true&since=`):
   one call covers every repo. A notification on a watched PR queues a

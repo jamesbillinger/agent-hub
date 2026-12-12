@@ -3737,6 +3737,43 @@ async function suspendSession(sessionId: string): Promise<void> {
   if (gridViewActive) syncGridCards();
 }
 
+/**
+ * Restart a running session's process in place: same conversation (it comes
+ * back with --resume), but a fresh CLI, so it loads MCP servers, skills,
+ * settings and CLAUDE.md changes made since it started. Waits for an
+ * in-flight turn first so the transcript isn't cut short.
+ */
+async function restartSession(sessionId: string): Promise<void> {
+  const session = sessions.get(sessionId);
+  if (!session) return;
+  if (!session.isRunning) {
+    addChatMessage(sessionId, { type: "system", result: "Starting session..." });
+    await startSessionProcess(session);
+    return;
+  }
+  if (chatSessions.get(sessionId)?.isProcessing) {
+    addChatMessage(sessionId, { type: "system", result: "Waiting for the current turn to finish before restarting… (Esc interrupts it)" });
+    if (!(await waitForTurnEnd(sessionId))) {
+      addChatMessage(sessionId, { type: "system", result: "⚠️ Turn still running after 2 minutes — restarting anyway; the in-flight turn may be cut short." });
+    }
+  }
+  if (isJsonAgent(session.agentType)) {
+    await killJsonProcessIntentionally(sessionId);
+  } else {
+    await invoke("kill_pty", { sessionId });
+  }
+  session.isRunning = false;
+  // Let the old process exit before its replacement resumes the same transcript
+  await new Promise((r) => setTimeout(r, 500));
+  addChatMessage(sessionId, {
+    type: "system",
+    result: "Restarting session to reload MCP servers, skills and settings. The conversation carries on.",
+  });
+  await startSessionProcess(session);
+  renderSessionList();
+  if (gridViewActive) syncGridCards();
+}
+
 async function closeSession(sessionId: string) {
   const session = sessions.get(sessionId);
   if (!session) {
@@ -4861,6 +4898,10 @@ function showSessionContextMenu(x: number, y: number, sessionId: string) {
   const ctxSession = sessions.get(sessionId);
   if (ctxSession && isJsonAgent(ctxSession.agentType)) {
     addMenuItem(menu, poppedOutSessions.has(sessionId) ? "Show Window" : "Open in New Window", () => popOutSession(sessionId));
+    if (ctxSession.isRunning) {
+      // Picks up MCP servers, skills and settings added since it started
+      addMenuItem(menu, "Restart Session", () => void restartSession(sessionId));
+    }
   }
 
   // Edit session (opens full edit modal with env vars, agent type, etc.)
@@ -6050,7 +6091,7 @@ async function handleSlashCommand(sessionId: string, command: string): Promise<b
 • \`/exitall\` - Suspend all other sessions
 • \`/reset\` - **Wipe Claude's memory** of this conversation and start fresh (chat log stays visible, but Claude won't remember it)
 • \`/model [name]\` - Switch Claude model (opus, sonnet, haiku, or full ID). A running session switches in place, no restart
-• \`/restart\` - Restart an inactive session process
+• \`/restart\` (or \`/reload\`) - Restart the session's process, keeping the conversation, to pick up new MCP servers, skills and settings
 • \`/status\` - Show session status
 • \`/btw <question>\` - Ask a side question without interrupting Claude (answered from context, no tools, not added to the conversation)
 
@@ -6108,12 +6149,8 @@ async function handleSlashCommand(sessionId: string, command: string): Promise<b
       return true;
 
     case "restart":
-      if (!session.isRunning) {
-        addChatMessage(sessionId, { type: "system", result: "Restarting session..." });
-        await startSessionProcess(session);
-      } else {
-        addChatMessage(sessionId, { type: "system", result: "Session is already running." });
-      }
+    case "reload":
+      await restartSession(sessionId);
       return true;
 
     case "reset":
