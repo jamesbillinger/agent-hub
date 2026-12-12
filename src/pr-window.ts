@@ -484,7 +484,7 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
       menuEl!.appendChild(b);
     };
     item("Open on GitHub", () => void host.openUrl(pr.url));
-    if (pr.state === "new") item(pr.watched ? "Start session now" : "Start review", () => void startReview(pr));
+    if (pr.state === "new") item(pr.watched ? "Self-review now" : "Start review", () => void startReview(pr));
     if (pr.state === "ignored") item("Un-ignore", () => void setIgnored(pr, false));
     else item("Ignore", () => void setIgnored(pr, true));
     document.body.appendChild(menuEl);
@@ -536,7 +536,7 @@ export async function enterPrWindow(host: PrWindowHost): Promise<void> {
         startEl.innerHTML = pr.watched ? `<div class="pr-start-box">
           <p>Watching your PR <strong>${esc(shortRepo(pr.repo))}#${pr.number}</strong>: ${esc(watchLabel(pr).text)}.</p>
           <p class="pr-muted">A session starts on its own when someone comments or reviews.</p>
-          <button class="pr-primary">Start session now</button></div>` : `<div class="pr-start-box">
+          <button class="pr-primary">Self-review now</button></div>` : `<div class="pr-start-box">
           <p><strong>${esc(shortRepo(pr.repo))}#${pr.number}</strong> hasn't been reviewed yet.</p>
           <p class="pr-muted">${pr.is_own ? "Your PR: a self-review, findings stay in the session." : `By ${esc(pr.author)}.`}</p>
           <button class="pr-primary">Start review</button></div>`;

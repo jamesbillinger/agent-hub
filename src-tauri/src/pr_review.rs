@@ -745,7 +745,9 @@ fn send_to_session(session_id: &str, text: &str) -> Result<(), String> {
     write_to_process(session_id.to_string(), msg)
 }
 
-fn context_block(cfg: &PrReviewConfig, pr: &PrReview, worktree: &Path) -> String {
+/// `started_by_event`: a watched PR whose session an event started is babysat;
+/// one James starts by hand gets a self-review first.
+fn context_block(cfg: &PrReviewConfig, pr: &PrReview, worktree: &Path, started_by_event: bool) -> String {
     let account = login_for(cfg, &pr.repo).unwrap_or_else(|| "(gh active account)".into());
     format!(
         "PR: {url}\nRepo: {repo}\nNumber: {num}\nTitle: {title}\nAuthor: {author}\nMode: {mode}\nDraft: {draft}\n\
@@ -756,8 +758,10 @@ fn context_block(cfg: &PrReviewConfig, pr: &PrReview, worktree: &Path) -> String
         num = pr.number,
         title = pr.title,
         author = pr.author,
-        mode = if pr.watched {
+        mode = if pr.watched && started_by_event {
             "watching (James's own PR in a repo he doesn't own: he's waiting on its reviewers)"
+        } else if pr.watched {
+            "self-review, then watching (James's own PR in a repo he doesn't own; he started this session by hand)"
         } else if pr.is_own {
             "self-review (James's own PR)"
         } else {
@@ -809,7 +813,7 @@ fn start_review_with(cfg: &PrReviewConfig, mut pr: PrReview, extra: Option<&str>
     let was_running = is_running(&session_id);
     ensure_running(cfg, &pr, &session_id, &wt)?;
     if created || pr.last_reviewed_sha.is_none() {
-        let mut msg = format!("/pr-review\n\n{}", context_block(cfg, &pr, &wt));
+        let mut msg = format!("/pr-review\n\n{}", context_block(cfg, &pr, &wt, extra.is_some()));
         if let Some(extra) = extra {
             msg.push_str("\n\n");
             msg.push_str(extra);

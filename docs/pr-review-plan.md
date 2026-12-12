@@ -235,6 +235,10 @@ webhook (that needs admin on each), so the app polls:
   happens**. The first event starts the session in mode `watching`, with the
   event in the opening message. The skill's `watching` mode summarizes,
   drafts replies or fixes, and posts or pushes nothing without James's OK.
+- **Self-review now** (the button on a watched PR with no session) starts it
+  in mode `self-review, then watching` instead: a full self-review of his PR
+  (drafts too), findings in the session, then event handling as in
+  `watching`. A session an event starts stays plain `watching`.
 - Settings → PR Reviews holds the intervals and working hours. They live in
   `pr-reviews.json` under `watch`, read and written by `pr_watch_get` /
   `pr_watch_set`, not AppSettings. Off by default and turned on per machine:
