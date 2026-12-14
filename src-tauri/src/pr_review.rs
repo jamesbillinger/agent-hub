@@ -605,7 +605,11 @@ fn worktree_dir(cfg: &PrReviewConfig, repo: &str, number: i64) -> PathBuf {
 fn ensure_worktree(cfg: &PrReviewConfig, repo: &str, number: i64, sha: &str) -> Result<PathBuf, String> {
     let clone = ensure_clone(cfg, repo)?;
     let refspec = format!("+refs/pull/{}/head:refs/pr-review/{}", number, number);
-    git(&["fetch", "--quiet", "origin", &refspec], &clone)?;
+    // GH_TOKEN for the owner's account: git's credential helper is `gh auth
+    // git-credential`, which otherwise answers with gh's active account (often
+    // the personal one, which can't see the org's private repos).
+    let token = token_for(cfg, repo);
+    run("git", &["fetch", "--quiet", "origin", &refspec], Some(&clone), token.as_deref())?;
     let wt = worktree_dir(cfg, repo, number);
     if wt.join(".git").exists() {
         git(&["checkout", "--quiet", "--detach", sha], &wt)?;
