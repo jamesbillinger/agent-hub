@@ -162,7 +162,8 @@ window `src/pr-window.ts`, skill `~/.claude-work/skills/pr-review/SKILL.md`.
   app on several Macs; only one should watch).
 - The same notifications admit PRs outside the owned repos that request
   James's review by name (`admit_review_request`): the review starts at once,
-  like an owned repo's PR, and later activity arrives by notification.
+  like an owned repo's PR (drafts too: a request by name means review it
+  now, in owned repos as well), and later activity arrives by notification.
 - Local API (local token): `GET /api/prs`, `POST /api/prs/sync|add|start|ignore|watch-check`.
 
 ## Session Subtitles (Haiku)

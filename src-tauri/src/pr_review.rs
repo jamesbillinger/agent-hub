@@ -1244,8 +1244,13 @@ fn handle_event(event: &str, payload: &serde_json::Value) -> Result<(), String> 
             }
             // Opened / ready / reopened admit (and start) an eligible PR;
             // synchronize moves the worktree and tells the session; the rest
-            // refresh title and draft state.
-            upsert_open_pr(&cfg, &repo, &gh, false, true)?;
+            // refresh title and draft state. A review requested of James by
+            // name admits a draft too (the author wants eyes on it now).
+            let asked = action == "review_requested"
+                && is_own_login(&cfg, &repo, &str_at(payload, "/requested_reviewer/login"))
+                && !db_get(&repo, gh.number).is_some_and(|p| p.state == "ignored")
+                && skip_reason(&cfg, &repo, &gh, false) == Some("draft");
+            upsert_open_pr(&cfg, &repo, &gh, asked, true)?;
             Ok(())
         }
         "pull_request_review" if action == "submitted" => {
@@ -1657,7 +1662,8 @@ fn admit_review_request(cfg: &PrReviewConfig, repo: &str, number: i64, account: 
     let out = gh(&["pr", "view", &number.to_string(), "-R", repo, "--json", GH_PR_FIELDS], Some(token))?;
     let gh_pr: GhPr = serde_json::from_str(&out).map_err(|e| format!("gh pr view {}#{}: {}", repo, number, e))?;
     let author = normalize_login(&gh_pr.author.login);
-    if gh_pr.state != "OPEN" || gh_pr.is_draft || cfg.ignored_authors.iter().any(|a| normalize_login(a) == author) {
+    // Drafts too: being asked by name means the author wants eyes on it now
+    if gh_pr.state != "OPEN" || cfg.ignored_authors.iter().any(|a| normalize_login(a) == author) {
         return Ok(false);
     }
     println!("[pr-watch] {}#{}: review requested, starting review", repo, number);
