@@ -227,6 +227,12 @@ static SESSION_MESSAGES: Lazy<Mutex<HashMap<String, Vec<serde_json::Value>>>> =
 static SESSION_MESSAGES_LOADED: Lazy<Mutex<std::collections::HashSet<String>>> =
     Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
 
+// How many of a session's SESSION_MESSAGES are already in the DB. Held for the
+// whole of any history write, so writes can't interleave.
+#[cfg(not(target_os = "ios"))]
+static SESSION_MESSAGES_SAVED: Lazy<Mutex<HashMap<String, usize>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
 // Sessions whose SESSION_MESSAGES have grown since the last DB write
 #[cfg(not(target_os = "ios"))]
 static SESSION_MESSAGES_DIRTY: Lazy<Mutex<std::collections::HashSet<String>>> =
@@ -411,8 +417,11 @@ fn ensure_session_messages_loaded(session_id: &str) {
     if let Ok(Some(buffer)) = load_terminal_buffer(session_id.to_string()) {
         let db_messages = parse_buffer_to_messages(&buffer);
         if !db_messages.is_empty() {
+            let mut saved = SESSION_MESSAGES_SAVED.lock();
+            saved.insert(session_id.to_string(), db_messages.len());
             let mut messages = SESSION_MESSAGES.lock();
-            messages.insert(session_id.to_string(), db_messages);
+            // Anything appended while this loaded goes after it
+            messages.entry(session_id.to_string()).or_default().splice(0..0, db_messages);
         }
     }
 }
@@ -450,26 +459,96 @@ fn append_session_message(session_id: &str, message: serde_json::Value) {
     SESSION_MESSAGES_DIRTY.lock().insert(session_id.to_string());
 }
 
-/// Write one session's in-memory messages to the DB. A full rewrite (gzip of
-/// the whole history, tens of MB on a long session), so never call this on the
-/// main thread or per message.
+/// Write the messages added since the last save to the DB, as one more row in
+/// `history_chunks`.
+///
+/// Appends, never rewrites: this used to store the whole history again each
+/// time, every 30s and at every turn end, which on a long session meant
+/// hundreds of MB of buffers per save. macOS doesn't hand freed blocks that
+/// size back, and overlapping saves stacked up, so the app's memory climbed
+/// until the machine ran out.
 #[cfg(not(target_os = "ios"))]
 fn persist_session_messages(session_id: &str) {
+    let mut saved = SESSION_MESSAGES_SAVED.lock();
     // Clear first: an append that lands mid-write re-marks the session
     SESSION_MESSAGES_DIRTY.lock().remove(session_id);
-    let messages = {
-        let msgs = SESSION_MESSAGES.lock();
-        match msgs.get(session_id) {
-            Some(m) if !m.is_empty() => m.clone(),
-            _ => return,
-        }
+    let already = saved.get(session_id).copied().unwrap_or(0);
+    let added = match SESSION_MESSAGES.lock().get(session_id) {
+        Some(m) if m.len() > already => m[already..].to_vec(),
+        _ => return,
     };
-    let buffer_content = serde_json::to_string(&messages).unwrap_or_default();
-    let _ = save_terminal_buffer_to_db(session_id, &buffer_content);
+    let result = append_history_chunk(&DB_CONNECTION.lock(), session_id, &added);
+    match result {
+        Ok(()) => {
+            saved.insert(session_id.to_string(), already + added.len());
+        }
+        Err(e) => {
+            eprintln!("[history] saving {}: {}", session_id, e);
+            SESSION_MESSAGES_DIRTY.lock().insert(session_id.to_string());
+        }
+    }
+}
+
+/// Add one chunk: the messages as gzipped JSON lines.
+fn append_history_chunk(conn: &Connection, session_id: &str, messages: &[serde_json::Value]) -> Result<(), String> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    for message in messages {
+        writeln!(encoder, "{}", message).map_err(|e| format!("Failed to compress history: {}", e))?;
+    }
+    let data = encoder.finish().map_err(|e| format!("Failed to finish compression: {}", e))?;
+    conn.execute(
+        "INSERT INTO history_chunks (session_id, data) VALUES (?1, ?2)",
+        params![session_id, data],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The chunks saved after a session's buffer row, as JSON lines in order.
+fn load_history_chunks(conn: &Connection, session_id: &str) -> Result<String, String> {
+    let mut stmt = conn
+        .prepare("SELECT data FROM history_chunks WHERE session_id = ?1 ORDER BY id")
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([session_id]).map_err(|e| e.to_string())?;
+    let mut lines = String::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let data: Vec<u8> = row.get(0).map_err(|e| e.to_string())?;
+        GzDecoder::new(&data[..])
+            .read_to_string(&mut lines)
+            .map_err(|e| format!("Failed to decompress history: {}", e))?;
+    }
+    Ok(lines)
+}
+
+/// A buffer row (JSON array or JSON lines) plus the JSON lines saved after it.
+fn join_history(base: Option<String>, lines: String) -> Option<String> {
+    if lines.is_empty() {
+        return base;
+    }
+    let mut text = base.unwrap_or_default();
+    text.truncate(text.trim_end().len());
+    if text.starts_with('[') && text.ends_with(']') {
+        // Keep it one JSON array, the form the frontend parses without recovery
+        text.pop();
+        for line in lines.lines() {
+            if text.len() > 1 {
+                text.push(',');
+            }
+            text.push_str(line);
+        }
+        text.push(']');
+    } else {
+        if !text.is_empty() {
+            text.push('\n');
+        } else {
+            return join_history(Some("[]".to_string()), lines);
+        }
+        text.push_str(&lines);
+    }
+    Some(text)
 }
 
 /// Save the in-memory SESSION_MESSAGES buffer for a session to the database.
-/// Uses save_terminal_buffer_to_db directly to avoid re-updating SESSION_MESSAGES.
 #[cfg(not(target_os = "ios"))]
 fn save_session_messages_to_db(session_id: &str) {
     persist_session_messages(session_id);
@@ -1014,6 +1093,15 @@ fn get_db_path() -> PathBuf {
     data_dir.join("sessions.db")
 }
 
+const HISTORY_CHUNKS_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS history_chunks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        data BLOB NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_history_chunks_session ON history_chunks(session_id, id);";
+
 /// Run database migrations once at startup using the shared connection.
 /// Must be called before any other DB operations.
 fn run_db_migrations() {
@@ -1077,6 +1165,9 @@ fn run_db_migrations() {
         )",
         [],
     ).expect("Failed to create terminal_buffers table");
+
+    // Chat history saved since the session's terminal_buffers row, in order
+    conn.execute_batch(HISTORY_CHUNKS_SCHEMA).expect("Failed to create history_chunks table");
 
     // Create paired_devices table for remote access authentication
     conn.execute(
@@ -3232,6 +3323,8 @@ fn spawn_json_process(
             }
             // Clear in-memory message buffer (already saved to DB)
             {
+                let mut saved = SESSION_MESSAGES_SAVED.lock();
+                saved.remove(&session_id_clone);
                 let mut messages = SESSION_MESSAGES.lock();
                 messages.remove(&session_id_clone);
             }
@@ -3405,17 +3498,20 @@ fn save_terminal_buffer_to_db(session_id: &str, buffer_content: &str) -> Result<
     // Encode to base64 for safe text storage
     let encoded = BASE64.encode(&compressed);
 
-    let conn = DB_CONNECTION.lock();
+    let mut conn = DB_CONNECTION.lock();
     let now = chrono::Utc::now().to_rfc3339();
 
-    conn.execute(
+    // The buffer is the complete history, so the chunks are now part of it
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
         "INSERT OR REPLACE INTO terminal_buffers (session_id, buffer_data, updated_at)
          VALUES (?1, ?2, ?3)",
         params![session_id, encoded, now],
     )
     .map_err(|e| e.to_string())?;
-
-    Ok(())
+    tx.execute("DELETE FROM history_chunks WHERE session_id = ?1", params![session_id])
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// Compress and save terminal buffer content to the database
@@ -3429,10 +3525,12 @@ fn save_terminal_buffer(session_id: String, buffer_content: String) -> Result<()
     {
         let db_messages = parse_buffer_to_messages(&buffer_content);
         if !db_messages.is_empty() {
-            let mut messages = SESSION_MESSAGES.lock();
-            messages.insert(session_id.clone(), db_messages);
-            let mut loaded = SESSION_MESSAGES_LOADED.lock();
-            loaded.insert(session_id.clone());
+            let mut saved = SESSION_MESSAGES_SAVED.lock();
+            save_terminal_buffer_to_db(&session_id, &buffer_content)?;
+            saved.insert(session_id.clone(), db_messages.len());
+            SESSION_MESSAGES.lock().insert(session_id.clone(), db_messages);
+            SESSION_MESSAGES_LOADED.lock().insert(session_id);
+            return Ok(());
         }
     }
 
@@ -3483,8 +3581,16 @@ fn load_terminal_buffer(session_id: String) -> Result<Option<String>, String> {
         |row| row.get(0),
     );
 
-    match result {
-        Ok(encoded) => {
+    let encoded = match result {
+        Ok(encoded) => Some(encoded),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    let lines = load_history_chunks(&conn, &session_id)?;
+    drop(conn);
+
+    let base = match encoded {
+        Some(encoded) => {
             // Decode from base64
             let compressed = BASE64
                 .decode(&encoded)
@@ -3496,12 +3602,11 @@ fn load_terminal_buffer(session_id: String) -> Result<Option<String>, String> {
             decoder
                 .read_to_string(&mut decompressed)
                 .map_err(|e| format!("Failed to decompress buffer: {}", e))?;
-
-            Ok(Some(decompressed))
+            Some(decompressed)
         }
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(e.to_string()),
-    }
+        None => None,
+    };
+    Ok(join_history(base, lines))
 }
 
 /// Delete terminal buffer when session is deleted
@@ -3513,6 +3618,8 @@ fn delete_terminal_buffer(session_id: String) -> Result<(), String> {
         params![session_id],
     )
     .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM history_chunks WHERE session_id = ?1", params![session_id])
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -6991,6 +7098,32 @@ pub fn run() {
 #[cfg(all(test, not(target_os = "ios")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_chunks_read_back_after_the_buffer() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY); INSERT INTO sessions VALUES ('a'), ('b');").unwrap();
+        conn.execute_batch(HISTORY_CHUNKS_SCHEMA).unwrap();
+        let msg = |i: usize| serde_json::json!({ "type": "user", "result": format!("línea {}\n\"q\" ]", i) });
+        let all: Vec<_> = (0..6).map(msg).collect();
+        append_history_chunk(&conn, "a", &all[2..5]).unwrap();
+        append_history_chunk(&conn, "b", &[msg(99)]).unwrap();
+        append_history_chunk(&conn, "a", &all[5..]).unwrap();
+        let lines = || load_history_chunks(&conn, "a").unwrap();
+
+        let array = join_history(Some(serde_json::to_string(&all[..2]).unwrap()), lines()).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&array).unwrap(), all);
+        let json_lines = format!("{}\n{}\n", all[0], all[1]);
+        assert_eq!(parse_buffer_to_messages(&join_history(Some(json_lines), lines()).unwrap()), all);
+        for empty in [None, Some(String::new()), Some("[]".to_string())] {
+            let text = join_history(empty, lines()).unwrap();
+            assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&text).unwrap(), all[2..]);
+        }
+        assert_eq!(join_history(Some("x".into()), String::new()).as_deref(), Some("x"));
+
+        conn.execute("DELETE FROM sessions WHERE id = 'a'", []).unwrap();
+        assert_eq!(lines(), "");
+    }
 
     fn register(session_id: &str, child_id: u32) {
         let (tx, _rx) = tokio::sync::mpsc::channel::<String>(1);

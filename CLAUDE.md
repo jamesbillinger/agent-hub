@@ -166,6 +166,15 @@ window `src/pr-window.ts`, skill `~/.claude-work/skills/pr-review/SKILL.md`.
   now, in owned repos as well), and later activity arrives by notification.
 - Local API (local token): `GET /api/prs`, `POST /api/prs/sync|add|start|ignore|watch-check`.
 
+## Chat History Storage
+
+A session's history is its `terminal_buffers` row (complete, gzip + base64) plus
+the `history_chunks` rows saved after it, in id order; `load_terminal_buffer`
+joins them. `persist_session_messages` only ever appends a chunk with the new
+messages. Don't go back to rewriting the whole history on save: histories reach
+270 MB+, every window flushes every 30s, and macOS doesn't hand freed blocks
+that size back, so memory climbs until the machine runs out.
+
 ## Session Subtitles (Haiku)
 
 After each completed turn of a chat session the backend may write a one-line
