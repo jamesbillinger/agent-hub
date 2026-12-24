@@ -3057,6 +3057,10 @@ fn spawn_json_process(
                 cmd.env(key, value);
             }
 
+            // The CLI leaves its Artifact tools out of --print sessions unless
+            // this is set; without them a claude.ai/artifact link can't be opened.
+            cmd.env("CLAUDE_CODE_ARTIFACT", "1");
+
             // Apply global CLAUDE_CONFIG_DIR from app settings (if not overridden per-session)
             if let Some(expanded) = resolve_claude_config_dir(&custom_envs) {
                 cmd.env("CLAUDE_CONFIG_DIR", &expanded);
