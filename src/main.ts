@@ -8260,6 +8260,24 @@ function addSessionEvent(sessionId: string, eventType: "resumed" | "stopped" | "
 }
 
 /**
+ * The summary the CLI hands itself after a compaction. It arrives as a user
+ * message, but nobody typed it and it runs to pages, so it renders collapsed.
+ * Matched on the text, since not every history source keeps the CLI's flags;
+ * text typed here is in `result`, so quoting a summary doesn't match.
+ */
+function compactSummaryText(message: ClaudeJsonMessage): string | null {
+  const content: unknown = message.message?.content;
+  if (message.type !== "user" || message.result !== undefined || typeof content !== "string") return null;
+  return /^(<artifact-content-authored-by-others\/>[\s\S]{0,500}?)?This session is being continued from a previous conversation/
+    .test(content.trimStart()) ? content : null;
+}
+
+function renderCompactSummary(messageEl: HTMLElement, text: string): void {
+  messageEl.classList.add("system", "compact-summary");
+  messageEl.innerHTML = `<details><summary>Compaction summary</summary><div class="compact-summary-text">${escapeHtml(text)}</div></details>`;
+}
+
+/**
  * Add a message to the chat UI
  */
 function addChatMessage(sessionId: string, message: ClaudeJsonMessage, persist = true) {
@@ -8325,7 +8343,10 @@ function addChatMessage(sessionId: string, message: ClaudeJsonMessage, persist =
     messageEl.dataset.agentRun = agentRun;
   }
 
-  if (message.type === "user") {
+  const compactSummary = compactSummaryText(message);
+  if (compactSummary !== null) {
+    renderCompactSummary(messageEl, compactSummary);
+  } else if (message.type === "user") {
     // Extract user content from either desktop format (result) or mobile format (message.content)
     const userContent = message.result ?? message.message?.content;
     // Skip rendering user messages with empty/non-string content (e.g., tool_result messages)
@@ -8517,7 +8538,7 @@ function addChatMessage(sessionId: string, message: ClaudeJsonMessage, persist =
   if (wasAtBottom) trimTranscript(chatSession);
 
   // Only auto-scroll if was already at bottom (or user message)
-  if (wasAtBottom || message.type === "user") {
+  if (wasAtBottom || (message.type === "user" && compactSummary === null)) {
     // Use requestAnimationFrame to ensure DOM is painted before scrolling
     requestAnimationFrame(() => {
       chatSession.messagesEl.scrollTop = chatSession.messagesEl.scrollHeight;
@@ -9593,6 +9614,7 @@ function navigateChatSearch(direction: "prev" | "next"): void {
   // Highlight and scroll to current
   const current = chatSearchState.matches[chatSearchState.currentIndex];
   current.classList.add("search-current");
+  current.closest("details")?.setAttribute("open", ""); // a match inside a collapsed summary
   current.scrollIntoView({ behavior: "smooth", block: "center" });
 
   // Update count display
@@ -9877,7 +9899,10 @@ function buildMessageEl(chatSession: ChatSession, message: ClaudeJsonMessage): H
     messageEl.dataset.agentRun = agentRun;
   }
 
-  if (message.type === "user") {
+  const compactSummary = compactSummaryText(message);
+  if (compactSummary !== null) {
+    renderCompactSummary(messageEl, compactSummary);
+  } else if (message.type === "user") {
     // Messages typed here carry the text in `result`; records restored from
     // the JSONL transcript (and from mobile) carry it in `message.content`.
     // Tool results are arrays there and are never shown.

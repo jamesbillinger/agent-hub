@@ -156,6 +156,10 @@ function SideQuestion({ message }: { message: Message }) {
   );
 }
 
+// Same match as compactSummaryText in the desktop's src/main.ts
+const COMPACT_SUMMARY =
+  /^(<artifact-content-authored-by-others\/>[\s\S]{0,500}?)?This session is being continued from a previous conversation/;
+
 function UserMessageContent({ message }: { message: Message }) {
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const uuid = message.uuid;
@@ -168,6 +172,16 @@ function UserMessageContent({ message }: { message: Message }) {
   const images = message.images || extractUserImages(message);
 
   if (!text && images.length === 0) return null;
+
+  // The CLI's own summary after a compaction: pages long, and nobody typed it
+  if (message.result === undefined && COMPACT_SUMMARY.test(text.trimStart())) {
+    return (
+      <details className="px-4 py-2 text-sm text-gray-500">
+        <summary className="text-center">Compaction summary</summary>
+        <div className="mt-2 whitespace-pre-wrap break-words text-gray-300">{text}</div>
+      </details>
+    );
+  }
 
   return (
     <>

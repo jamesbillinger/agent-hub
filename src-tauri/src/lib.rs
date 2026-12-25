@@ -924,6 +924,17 @@ struct ClaudeUsage {
     cache_creation: Option<CacheCreationDetail>,
 }
 
+/// Message content: blocks, or a plain string on messages the CLI writes
+/// itself, e.g. the summary after a compaction. A line that doesn't parse goes
+/// to the frontend by a separate event that isn't ordered with this one, and a
+/// summary arriving after its turn's `result` left the session "working" forever.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ClaudeMessageContent {
+    Text(String),
+    Blocks(Vec<ClaudeContentItem>),
+}
+
 /// Claude JSON message inner message structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ClaudeMessageInner {
@@ -940,7 +951,7 @@ struct ClaudeMessageInner {
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<Vec<ClaudeContentItem>>,
+    content: Option<ClaudeMessageContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stop_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1040,8 +1051,7 @@ struct ClaudeJsonMessage {
 ///   it was folded in at a tool-call boundary.
 /// - the `isReplay` echo of a user message (--replay-user-messages): it
 ///   duplicates what the frontend already showed and saved where it was typed.
-///   Its plain-string content doesn't fit ClaudeJsonMessage, so it would
-///   otherwise land in the raw-output fallback and render a second bubble.
+///   Passed on as a message it would render a second bubble.
 fn stream_protocol_event(line: &str) -> Option<(&'static str, serde_json::Value)> {
     let json_str = &line[line.find('{')?..];
     // Cheap prefilter: most lines are none of these
@@ -3821,6 +3831,10 @@ fn readable_message_text(msg: &serde_json::Value) -> Option<(&'static str, Strin
     let kind = msg.get("type").and_then(|t| t.as_str())?;
     // Subagent output is a level below the conversation
     if msg.get("parent_tool_use_id").map_or(false, |v| !v.is_null()) {
+        return None;
+    }
+    // Written by the CLI (a compaction summary, say), not typed by the user
+    if msg.get("isSynthetic").and_then(|v| v.as_bool()) == Some(true) {
         return None;
     }
     let content = msg.get("result").or_else(|| msg.get("message").and_then(|m| m.get("content")));
@@ -7215,9 +7229,24 @@ mod tests {
     }
 
     #[test]
+    fn string_and_block_content_both_parse_and_round_trip() {
+        for content in [
+            serde_json::json!("This session is being continued"),
+            serde_json::json!([{ "type": "text", "text": "hi" }]),
+        ] {
+            let line = serde_json::json!({
+                "type": "user", "isSynthetic": true,
+                "message": { "role": "user", "content": content },
+            }).to_string();
+            let parsed = parse_claude_json(&line).expect("should parse");
+            assert_eq!(serde_json::to_value(&parsed).unwrap()["message"]["content"], content);
+        }
+    }
+
+    #[test]
     fn stream_protocol_lines_are_routed_not_rendered() {
-        // The replay echo: plain-string content that ClaudeJsonMessage can't
-        // parse, so before this it rendered as a second bubble
+        // The replay echo duplicates a message the frontend already shows,
+        // so letting it through would render a second bubble
         let replay = r#"{"type":"user","message":{"role":"user","content":"btw"},"uuid":"u1","isReplay":true}"#;
         let (event, payload) = stream_protocol_event(replay).unwrap();
         assert_eq!(event, "json-user-replayed");

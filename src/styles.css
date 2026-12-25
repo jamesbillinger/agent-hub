@@ -1411,6 +1411,34 @@ body.resizing-sidebar {
   opacity: 0.4;
 }
 
+/* The summary behind a compaction, collapsed under its divider */
+.chat-message.system.compact-summary {
+  align-self: stretch;
+  max-width: none;
+  background: transparent;
+  padding: 0;
+  margin: 0 0 8px;
+  text-align: center;
+}
+.compact-summary summary {
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+.compact-summary summary:hover {
+  color: var(--text-primary);
+}
+.compact-summary-text {
+  margin-top: 8px;
+  padding: 10px 12px;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+  background: var(--bg-secondary);
+  border-radius: 8px;
+}
+
 .chat-message.system.init-details {
   background: var(--bg-tertiary);
   border-radius: 8px;
