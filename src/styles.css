@@ -4278,7 +4278,7 @@ details.subagent-run.c5 { --run-color: #f7768e; }
   flex: 1;
   display: none;
   grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
-  grid-auto-rows: minmax(300px, calc(50vh - 34px));
+  grid-auto-rows: minmax(300px, calc(50vh - 34px - var(--later-bar-height, 0px) / 2));
   align-content: start;
   gap: 14px;
   padding: 50px 16px 16px;
@@ -4293,7 +4293,7 @@ details.subagent-run.c5 { --run-color: #f7768e; }
   }
   #grid-container[data-count="1"],
   #grid-container[data-count="2"] {
-    grid-auto-rows: calc(100vh - 66px);
+    grid-auto-rows: calc(100vh - 66px - var(--later-bar-height, 0px));
   }
   #grid-container[data-count="3"],
   #grid-container[data-count="4"] {
@@ -4643,7 +4643,8 @@ body.popout .chat-popout-btn {
   display: none !important;
 }
 
-.chat-popout-btn {
+.chat-popout-btn,
+.chat-later-btn {
   background: none;
   border: 1px solid transparent;
   color: var(--text-secondary);
@@ -4653,7 +4654,8 @@ body.popout .chat-popout-btn {
   cursor: pointer;
   margin-left: 8px;
 }
-.chat-popout-btn:hover {
+.chat-popout-btn:hover,
+.chat-later-btn:hover {
   color: var(--text-primary);
   border-color: var(--border-color);
 }
@@ -4689,7 +4691,8 @@ body.popout .chat-popout-btn {
 .grid-card-subtitle:empty {
   display: none;
 }
-.grid-card-popout {
+.grid-card-popout,
+.grid-card-later {
   flex-shrink: 0;
   width: 20px;
   height: 20px;
@@ -4703,7 +4706,8 @@ body.popout .chat-popout-btn {
   border-radius: 4px;
   cursor: pointer;
 }
-.grid-card-popout:hover {
+.grid-card-popout:hover,
+.grid-card-later:hover {
   color: var(--text-primary);
   background: var(--bg-hover);
 }
@@ -5170,3 +5174,146 @@ body.pr-chat-collapsed #pr-pane { flex: 1 1 auto !important; }
   cursor: pointer;
 }
 .pr-menu button:hover { background: var(--accent-primary); color: white; }
+
+/* ---- Later bar: sessions set aside ------------------------------------- */
+
+#later-bar {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-height: 104px;
+  overflow-y: auto;
+  padding: 6px 12px;
+  border-top: 1px solid var(--border-color);
+  background: var(--bg-secondary);
+  font-size: 12px;
+}
+#later-bar[hidden] {
+  display: none;
+}
+.later-bar-label {
+  color: var(--text-muted);
+  margin-right: 4px;
+}
+.later-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 360px;
+  padding: 4px 9px;
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 5px;
+  cursor: pointer;
+}
+.later-item:hover {
+  background: var(--bg-hover);
+}
+.later-item.due {
+  border-color: var(--accent-yellow);
+}
+.later-name,
+.later-note {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.later-note {
+  color: var(--text-muted);
+}
+.later-day {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+.later-item.due .later-day {
+  color: var(--accent-yellow);
+  font-weight: 600;
+}
+.later-dot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1px solid var(--text-muted);
+}
+.later-dot.running {
+  background: var(--accent-green);
+  border-color: var(--accent-green);
+}
+.later-dot.processing {
+  background: var(--accent-blue);
+  border-color: var(--accent-blue);
+  animation: pulse-processing 1s ease-in-out infinite;
+}
+.later-dot.finished {
+  background: var(--accent-yellow);
+  border-color: var(--accent-yellow);
+}
+
+/* Still in the full list, but visibly parked */
+.session-item.set-aside {
+  opacity: 0.55;
+}
+
+/* Cards have their own button; PR sessions are managed by their window's tabs */
+.grid-card .chat-later-btn,
+body.pr-window .chat-later-btn {
+  display: none;
+}
+
+.later-popup {
+  position: fixed;
+  z-index: 1000;
+  width: 300px;
+  padding: 12px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-input);
+  border-radius: 6px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  font-size: 12px;
+}
+.later-popup-title {
+  margin-bottom: 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+.later-popup input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--bg-input);
+  border: 1px solid var(--border-input);
+  border-radius: 4px;
+}
+.later-popup-days {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.later-popup-days button {
+  flex: 1;
+  padding: 5px 6px;
+  font: inherit;
+  white-space: nowrap;
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.later-popup-days button:hover {
+  background: var(--bg-hover);
+}
+.later-popup-days button.selected {
+  border-color: var(--accent-hover);
+}

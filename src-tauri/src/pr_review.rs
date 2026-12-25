@@ -688,6 +688,7 @@ fn ensure_session(pr: &PrReview, worktree: &Path) -> Result<(String, bool), Stri
         cache_ttl_secs: None,
         keepalive_until: None,
         ai_title: None,
+        later: None,
     };
     save_session(session.clone())?;
     if let Some(app) = APP_HANDLE.lock().clone() {

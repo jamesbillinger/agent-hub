@@ -133,6 +133,21 @@ pop-out, hides the sidebar and shows just that session.
   Rust; the main window's save never overwrites it) and reopened on launch.
   Closing a pop-out forgets it; quitting keeps it.
 
+## Later Bar (minimized sessions)
+
+A session can be set aside with the card or footer `–` button, ⌘⇧M, or its
+context menu, with an optional day and note. It leaves the grid and the Active
+group and sits in `#later-bar` along the bottom of the main window. Popup and
+date logic are in `src/later.ts`; the bar and state changes are in `src/main.ts`.
+
+- State is `sessions.later` (JSON `{at, due?, note?}`), written only by
+  `set_session_later`; `save_session` leaves it alone.
+- Minimizing never stops the process. Reaching the day only highlights the item.
+- `switchToSession` in the main window takes a session off the bar, so code that
+  switches without the user picking that session must skip ones with `later` set.
+- Changes reach other windows through the `hub-session-later` event; a pop-out
+  showing the session closes.
+
 ## PR Reviews
 
 GitHub PRs in owned repos each get their own chat session; design and status in

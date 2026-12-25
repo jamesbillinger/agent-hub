@@ -43,6 +43,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Terminal } from "@xterm/xterm";
 import { enterPrWindow } from "./pr-window";
+import { compareLater, dayLabel, isDue, localDay, parseLater, showLaterPopup, type Later } from "./later";
 import { FitAddon } from "@xterm/addon-fit";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { WebLinksAddon } from "@xterm/addon-web-links";
@@ -308,6 +309,7 @@ interface Session {
   cacheExpiresAt?: string;  // RFC3339; when the prompt cache goes cold
   cacheTtlSecs?: number;    // 300 or 3600, whichever the CLI asked for
   keepaliveUntil?: string;  // RFC3339; keep the cache warm until this instant
+  later?: Later;            // set aside in the Later bar; undefined when it isn't
 }
 
 interface SessionData {
@@ -326,6 +328,7 @@ interface SessionData {
   cache_ttl_secs?: number | null;
   keepalive_until?: string | null;
   ai_title?: string | null;
+  later?: string | null;
 }
 
 interface Folder {
@@ -885,6 +888,7 @@ function recordSessionInput(sessionId: string): void {
  */
 function updateSessionActivityIndicator(sessionId: string, isActive: boolean): void {
   if (gridViewActive) updateGridCardStatus(sessionId);
+  if (sessions.get(sessionId)?.later) renderLaterBar();
   const sessionItem = document.querySelector(`.session-item[data-session-id="${sessionId}"]`);
   if (sessionItem) {
     if (isActive) {
@@ -1181,6 +1185,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   settingsTeamsReplyUrlInput = document.getElementById("settings-teams-reply-url") as HTMLInputElement;
 
   if (isPopout) document.body.classList.add("popout");
+  else initLaterBar();
 
   // Load window state and app settings. A pop-out has its own geometry,
   // managed in enterPopoutMode(); applying the main window's here would
@@ -1553,6 +1558,13 @@ document.addEventListener("DOMContentLoaded", async () => {
       renderSessionList();
     }
     if (isPopout && id === popoutSessionId) await refreshPopoutTitle();
+  });
+
+  // Set aside or brought back in another window
+  await listen<{ id: string; later: Later | null; from: string }>("hub-session-later", async (event) => {
+    const { id, later, from } = event.payload;
+    if (from !== windowLabel) applyLater(id, later ?? undefined);
+    if (later && isPopout && id === popoutSessionId) await getCurrentWindow().close();
   });
 
   // Session closed in the main window: a pop-out showing it has nothing left to show
@@ -2054,7 +2066,8 @@ document.addEventListener("DOMContentLoaded", async () => {
         // Create terminal if it doesn't exist
         await initializeTerminalView(session);
       }
-      switchToSession(sessionId);
+      // Set aside on purpose: a phone waking it mustn't pull it off the Later bar
+      if (!session.later) switchToSession(sessionId);
       renderSessionList();
 
       // Send notification
@@ -2296,6 +2309,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "g") {
       e.preventDefault();
       setGridView(!gridViewActive);
+    }
+    // Cmd+Shift+M to set the current session aside for later
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "m") {
+      const targetId = getFocusedSessionId();
+      if (targetId && !isPrWindow && !isMobileLayout) {
+        e.preventDefault();
+        promptLater(targetId, null);
+      }
     }
     // Cmd+F to search in the chat session the user is looking at
     if ((e.metaKey || e.ctrlKey) && e.key === "f") {
@@ -2648,6 +2669,7 @@ async function loadSavedSessions() {
         cacheExpiresAt: data.cache_expires_at ?? undefined,
         cacheTtlSecs: data.cache_ttl_secs ?? undefined,
         keepaliveUntil: data.keepalive_until ?? undefined,
+        later: parseLater(data.later),
       };
       sessions.set(session.id, session);
     }
@@ -2685,6 +2707,7 @@ function adoptSessionFromDb(sessionId: string): Promise<Session | undefined> {
       sortOrder: data.sort_order || minSortOrder - 1,
       envVars: data.env_vars || undefined,
       aiTitle: data.ai_title || undefined,
+      later: parseLater(data.later),
       folderId: data.folder_id || undefined,
     };
     // A backend-made session may sit in a folder the backend just created
@@ -3139,6 +3162,9 @@ async function initMobileMenuInfo(): Promise<void> {
 }
 
 async function switchToSession(sessionId: string) {
+  // Opening a session takes it off the Later bar
+  if (!isPopout && sessions.get(sessionId)?.later) bringBackFromLater(sessionId);
+
   if (gridViewActive) {
     const target = sessions.get(sessionId);
     if (target && isJsonAgent(target.agentType)) {
@@ -3865,7 +3891,7 @@ async function closeSession(sessionId: string) {
 
   // Switch to another session or show empty state
   if (activeSessionId === sessionId) {
-    const remaining = Array.from(sessions.keys());
+    const remaining = Array.from(sessions.values()).filter((s) => !s.later).map((s) => s.id);
     if (remaining.length > 0) {
       switchToSession(remaining[remaining.length - 1]);
     } else {
@@ -3991,6 +4017,9 @@ function cycleSessions(direction: "next" | "prev"): void {
   } else {
     sessionArray = getFilteredAndSortedSessions();
   }
+
+  // Stepping through sessions mustn't take the set-aside ones off the Later bar
+  sessionArray = sessionArray.filter(s => !s.later);
 
   if (sessionArray.length > 1 && activeSessionId) {
     const currentIndex = sessionArray.findIndex(s => s.id === activeSessionId);
@@ -4516,6 +4545,7 @@ function renderSessionListImmediate() {
   // Keep grid cards in sync with session membership (isRunning changes
   // always funnel through this render)
   if (gridViewActive) syncGridCards();
+  renderLaterBar();
 
   // Same funnel: any change to what's open lands here, so this is where the
   // working set gets persisted for the next launch
@@ -4535,7 +4565,7 @@ function renderSessionListImmediate() {
   // Render "Active Sessions" docked group above the scrollable list
   if (appSettings.show_active_sessions_group) {
     const runningSessions = Array.from(sessions.values())
-      .filter(s => s.isRunning && !isPrReviewSession(s))
+      .filter(s => s.isRunning && !isPrReviewSession(s) && !s.later)
       .sort((a, b) => a.sortOrder - b.sortOrder);
     if (runningSessions.length > 0) {
       const activeHeaderEl = document.createElement("div");
@@ -4652,7 +4682,7 @@ function createSessionItem(session: Session, index: number): HTMLElement {
   const item = document.createElement("div");
   // Preserve activity state across re-renders
   const isSessionActive = activityState.get(session.id)?.isActive || false;
-  item.className = `session-item${session.id === activeSessionId ? " active" : ""}${isSessionActive ? " session-active" : ""}`;
+  item.className = `session-item${session.id === activeSessionId ? " active" : ""}${isSessionActive ? " session-active" : ""}${session.later ? " set-aside" : ""}`;
   item.dataset.sessionId = session.id;
 
   // Only show agent badge for non-Claude sessions (most are Claude, so skip to save space)
@@ -4937,6 +4967,13 @@ function showSessionContextMenu(x: number, y: number, sessionId: string) {
     }
   }
 
+  if (ctxSession?.later) {
+    addMenuItem(menu, "Change Day or Note…", () => promptLater(sessionId, null));
+    addMenuItem(menu, "Remove from Later Bar", () => setLater(sessionId, undefined));
+  } else {
+    addMenuItem(menu, "Minimize for Later…", () => promptLater(sessionId, null));
+  }
+
   // Edit session (opens full edit modal with env vars, agent type, etc.)
   addMenuItem(menu, "Edit Session", () => showEditSessionModal(sessionId));
 
@@ -5172,6 +5209,185 @@ function updateStartBanner() {
 }
 
 // ============================================
+// Later bar - sessions set aside, along the bottom of the main window
+// ============================================
+
+// Set-aside sessions seen working, and those whose turn has ended since: the
+// bar marks the latter as having something new to read.
+const laterWorking = new Set<string>();
+const laterFinished = new Set<string>();
+// Notes of sessions brought back this run, offered again if they're re-minimized
+const lastLaterNotes = new Map<string, string>();
+let laterBarSignature = "";
+
+/** Ask for a day and note, then set the session aside (or update it if it already is). */
+function promptLater(sessionId: string, anchor: DOMRect | null): void {
+  const session = sessions.get(sessionId);
+  if (!session) return;
+  const current = session.later;
+  showLaterPopup(
+    anchor,
+    current ? session.name : `Minimize “${session.name}”`,
+    { due: current?.due, note: current?.note ?? lastLaterNotes.get(sessionId) },
+    (choice) => setLater(sessionId, { at: current?.at ?? new Date().toISOString(), ...choice })
+  );
+}
+
+/** Set a session aside, or bring it back with undefined. Its process is left alone. */
+function setLater(sessionId: string, later: Later | undefined): void {
+  if (!sessions.has(sessionId)) return;
+  applyLater(sessionId, later);
+  invoke("set_session_later", { sessionId, later: later ? JSON.stringify(later) : null })
+    .catch((err) => {
+      console.error("Failed to save Later state:", err);
+      showToast(`Couldn't save to the Later bar: ${err}`);
+    })
+    // After the save: this closes a pop-out showing the session
+    .finally(() => void emit("hub-session-later", { id: sessionId, later: later ?? null, from: windowLabel }));
+}
+
+function bringBackFromLater(sessionId: string): void {
+  const note = sessions.get(sessionId)?.later?.note;
+  setLater(sessionId, undefined);
+  if (note) showToast(`Note: ${note}`);
+}
+
+/** Reflect a change of Later state in this window. */
+function applyLater(sessionId: string, later: Later | undefined): void {
+  const session = sessions.get(sessionId);
+  if (!session) return;
+  const wasLater = !!session.later;
+  if (session.later?.note) lastLaterNotes.set(sessionId, session.later.note);
+  if (later) lastLaterNotes.delete(sessionId);
+  session.later = later;
+  if (!later) {
+    laterWorking.delete(sessionId);
+    laterFinished.delete(sessionId);
+  }
+  if (isPopout) return;
+
+  if (later && !wasLater) {
+    gridPinned.delete(sessionId);
+    if (activeSessionId === sessionId) {
+      chatSessions.get(sessionId)?.containerEl.classList.remove("active");
+      activeSessionId = null;
+      // Move on to whatever else is on screen or running
+      const next = gridViewActive
+        ? getGridSessions()[0]
+        : Array.from(sessions.values())
+            .filter((s) => s.isRunning && !s.later && !isPrReviewSession(s) && !poppedOutSessions.has(s.id))
+            .sort((a, b) => a.sortOrder - b.sortOrder)[0];
+      if (next && gridViewActive) activeSessionId = next.id;
+      else if (next) void switchToSession(next.id);
+      updateView();
+      updateStartBanner();
+    }
+  }
+  renderSessionList();
+}
+
+/** Rebuild the bar if anything it shows changed. */
+function renderLaterBar(): void {
+  if (isPopout) return;
+  const bar = document.getElementById("later-bar");
+  if (!bar) return;
+
+  const items = isMobileLayout
+    ? []
+    : Array.from(sessions.values())
+        .filter((s): s is Session & { later: Later } => !!s.later)
+        .sort((a, b) => compareLater(a.later, b.later))
+        .map((s) => {
+          if (chatSessions.get(s.id)?.isProcessing) {
+            laterWorking.add(s.id);
+            laterFinished.delete(s.id);
+          } else if (laterWorking.delete(s.id)) {
+            laterFinished.add(s.id);
+          }
+          const state = laterWorking.has(s.id) ? "processing"
+            : laterFinished.has(s.id) ? "finished"
+            : s.isRunning ? "running" : "stopped";
+          return {
+            id: s.id,
+            name: s.name,
+            subtitle: s.aiTitle ?? "",
+            note: s.later.note ?? "",
+            day: s.later.due ? dayLabel(s.later.due) : "",
+            due: isDue(s.later),
+            state,
+          };
+        });
+
+  // Renders come often; rebuilding under the pointer would swallow clicks
+  const signature = JSON.stringify(items);
+  if (signature === laterBarSignature) return;
+  laterBarSignature = signature;
+
+  bar.hidden = items.length === 0;
+  bar.innerHTML = "";
+  if (items.length === 0) return;
+
+  const label = document.createElement("span");
+  label.className = "later-bar-label";
+  label.textContent = `Later (${items.length})`;
+  bar.appendChild(label);
+
+  const stateText = { processing: "working", finished: "finished since you minimized it", running: "idle", stopped: "not running" };
+  for (const item of items) {
+    const el = document.createElement("button");
+    el.type = "button";
+    el.className = `later-item${item.due ? " due" : ""}`;
+    el.dataset.sessionId = item.id;
+    el.title = [item.name, item.subtitle, item.note && `Note: ${item.note}`, stateText[item.state as keyof typeof stateText]]
+      .filter(Boolean)
+      .join("\n");
+    el.innerHTML = `
+      <span class="later-dot ${item.state}"></span>
+      <span class="later-name">${escapeHtml(item.name)}</span>
+      ${item.note ? `<span class="later-note">${escapeHtml(item.note)}</span>` : ""}
+      ${item.day ? `<span class="later-day">${escapeHtml(item.day)}</span>` : ""}
+    `;
+    el.addEventListener("click", () => {
+      const overlay = document.getElementById("search-overlay");
+      if (overlay) overlay.hidden = true;
+      void switchToSession(item.id);
+    });
+    el.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      const menu = createContextMenu(e.clientX, e.clientY);
+      addMenuItem(menu, "Open", () => void switchToSession(item.id));
+      addMenuItem(menu, "Change Day or Note…", () => promptLater(item.id, el.getBoundingClientRect()));
+      addMenuDivider(menu);
+      addMenuItem(menu, "Close Session", () => void closeSession(item.id));
+    });
+    bar.appendChild(el);
+  }
+}
+
+/** Main window only: keep day labels current, and panes sized around the bar. */
+function initLaterBar(): void {
+  const bar = document.getElementById("later-bar");
+  if (!bar) return;
+
+  let renderedDay = localDay();
+  window.setInterval(() => {
+    if (localDay() === renderedDay) return;
+    renderedDay = localDay();
+    renderLaterBar();
+  }, 60_000);
+
+  let height = 0;
+  new ResizeObserver(() => {
+    if (bar.offsetHeight === height) return;
+    height = bar.offsetHeight;
+    // Grid rows are sized from the window height, so they need the bar's share
+    document.getElementById("main")!.style.setProperty("--later-bar-height", `${height}px`);
+    // Terminals refit on window resize; the bar changes their space the same way
+    window.dispatchEvent(new Event("resize"));
+  }).observe(bar);
+}
+
+// ============================================
 // Grid View - all active sessions as live cards
 // ============================================
 
@@ -5262,6 +5478,7 @@ function getGridSessions(): Session[] {
   // remain get the space; it comes back when that window closes
   const list = Array.from(sessions.values()).filter(
     (s) => ((s.isRunning && !isPrReviewSession(s)) || s.id === activeSessionId || gridPinned.has(s.id))
+      && !s.later
       && !gridDismissed.has(s.id)
       && !poppedOutSessions.has(s.id)
   );
@@ -5401,6 +5618,7 @@ function createGridCard(session: Session): HTMLElement {
       <span class="grid-card-cache"></span>
       <span class="grid-card-status"></span>
       ${isChat ? `<button class="grid-card-popout" title="Open in its own window">⧉</button><button class="grid-card-zoom" title="Zoom (Esc to close)">⤢</button>` : ""}
+      <button class="grid-card-later" title="Minimize for later (⌘⇧M)">–</button>
       <button class="grid-card-close" title="Suspend session (stop, keep history)">×</button>
     </div>
     <div class="grid-card-body">
@@ -5424,6 +5642,10 @@ function createGridCard(session: Session): HTMLElement {
     activeSessionId = session.id;
     renderSessionList();
     updateStartBanner();
+  });
+
+  card.querySelector(".grid-card-later")!.addEventListener("click", (e) => {
+    promptLater(session.id, (e.currentTarget as HTMLElement).getBoundingClientRect());
   });
 
   card.querySelector(".grid-card-close")!.addEventListener("click", async () => {
@@ -5860,6 +6082,7 @@ async function initializeChatView(session: Session): Promise<ChatSession> {
       <div class="chat-background" title="Background tasks"></div>
       <button class="chat-artifacts-btn" style="display: none;" title="Artifacts published in this session"></button>
       <button class="chat-activity-toggle" title="Show all tool calls and subagent output instead of rolling them up">⊞ activity</button>
+      <button class="chat-later-btn" title="Minimize for later (⌘⇧M)">–</button>
       <button class="chat-popout-btn" title="Open this session in its own window">⧉</button>
     </div>
   `;
@@ -5914,6 +6137,9 @@ async function initializeChatView(session: Session): Promise<ChatSession> {
 
   const popoutBtn = containerEl.querySelector(".chat-popout-btn") as HTMLButtonElement;
   popoutBtn.addEventListener("click", () => popOutSession(session.id));
+
+  const laterBtn = containerEl.querySelector(".chat-later-btn") as HTMLButtonElement;
+  laterBtn.addEventListener("click", () => promptLater(session.id, laterBtn.getBoundingClientRect()));
 
   const artifactsBtn = containerEl.querySelector(".chat-artifacts-btn") as HTMLButtonElement;
   artifactsBtn.addEventListener("click", (e) => {
@@ -11119,6 +11345,7 @@ let loadedWindowState: WindowState | null = null;
 async function popOutSession(sessionId: string): Promise<void> {
   const session = sessions.get(sessionId);
   if (!session) return;
+  if (session.later) bringBackFromLater(sessionId);
   try {
     await invoke("open_session_window", { sessionId, title: session.name });
     poppedOutSessions.add(sessionId);
@@ -11232,7 +11459,7 @@ function getOpenSessionIds(): string[] {
       .filter((id) => id && sessions.has(id));
   }
   const ids = Array.from(sessions.values())
-    .filter((s) => s.isRunning)
+    .filter((s) => s.isRunning && !s.later)
     .map((s) => s.id);
   if (activeSessionId && !ids.includes(activeSessionId)) ids.push(activeSessionId);
   return ids;

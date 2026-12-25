@@ -848,6 +848,10 @@ struct SessionData {
     /// under the name. Regenerated as the conversation moves on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ai_title: Option<String>,
+    /// Set aside in the desktop's "Later" bar: JSON `{at, due?, note?}`, owned
+    /// by the frontend (src/later.ts). None when the session isn't set aside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    later: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1133,6 +1137,9 @@ fn run_db_migrations() {
 
     // Migration: Haiku-written session subtitle
     let _ = conn.execute("ALTER TABLE sessions ADD COLUMN ai_title TEXT", []);
+
+    // Migration: session set aside in the "Later" bar (JSON)
+    let _ = conn.execute("ALTER TABLE sessions ADD COLUMN later TEXT", []);
 
     // Migration: Add running_pid column to track process PIDs across restarts
     let _ = conn.execute("ALTER TABLE sessions ADD COLUMN running_pid INTEGER", []);
@@ -1442,7 +1449,7 @@ fn is_valid_token(token: &str) -> bool {
 fn load_sessions() -> Result<Vec<SessionData>, String> {
     let conn = DB_CONNECTION.lock();
     let mut stmt = conn
-        .prepare("SELECT id, name, agent_type, command, working_dir, created_at, claude_session_id, sort_order, folder_id, env_vars, context_tokens, cache_expires_at, cache_ttl_secs, keepalive_until, ai_title FROM sessions ORDER BY sort_order ASC, created_at DESC")
+        .prepare("SELECT id, name, agent_type, command, working_dir, created_at, claude_session_id, sort_order, folder_id, env_vars, context_tokens, cache_expires_at, cache_ttl_secs, keepalive_until, ai_title, later FROM sessions ORDER BY sort_order ASC, created_at DESC")
         .map_err(|e| e.to_string())?;
 
     let sessions = stmt
@@ -1463,6 +1470,7 @@ fn load_sessions() -> Result<Vec<SessionData>, String> {
                 cache_ttl_secs: row.get(12).ok().flatten(),
                 keepalive_until: row.get(13).ok().flatten(),
                 ai_title: row.get(14).ok().flatten(),
+                later: row.get(15).ok().flatten(),
             })
         })
         .map_err(|e| e.to_string())?
@@ -1691,6 +1699,18 @@ fn set_session_keepalive(session_id: String, until: Option<String>) -> Result<()
     conn.execute(
         "UPDATE sessions SET keepalive_until = ?1 WHERE id = ?2",
         params![until, session_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Set a session aside in the "Later" bar, or bring it back with None.
+#[tauri::command]
+fn set_session_later(session_id: String, later: Option<String>) -> Result<(), String> {
+    let conn = DB_CONNECTION.lock();
+    conn.execute(
+        "UPDATE sessions SET later = ?1 WHERE id = ?2",
+        params![later, session_id],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -5078,6 +5098,7 @@ async fn api_create_session(
         cache_ttl_secs: None,
         keepalive_until: None,
         ai_title: None,
+        later: None,
     };
 
     // Save to database
@@ -5341,6 +5362,7 @@ async fn api_webhook_teams(
                 cache_ttl_secs: None,
                 keepalive_until: None,
                 ai_title: None,
+                later: None,
             };
             if let Err(e) = save_session(session.clone()) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response();
@@ -5626,6 +5648,7 @@ fn fire_job(job: &ScheduledJob) {
                 cache_ttl_secs: None,
                 keepalive_until: None,
                 ai_title: None,
+                later: None,
             };
             if save_session(session.clone()).is_err() { return; }
             let _ = app.emit("remote-session-created", serde_json::json!({
@@ -6922,6 +6945,7 @@ pub fn run() {
             update_session_cache_state,
             clear_session_cache_state,
             set_session_keepalive,
+            set_session_later,
             delete_session,
             update_session_claude_id,
             get_home_dir,
@@ -7047,6 +7071,7 @@ pub fn run() {
             update_session_cache_state,
             clear_session_cache_state,
             set_session_keepalive,
+            set_session_later,
             list_scheduled_jobs,
             create_scheduled_job,
             update_scheduled_job,
