@@ -1145,6 +1145,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   terminalContainerEl = document.getElementById("terminal-container")!;
   chatContainerEl = document.getElementById("chat-container")!;
   gridContainerEl = document.getElementById("grid-container")!;
+  // Window, sidebar and Later bar changes all resize the pane
+  new ResizeObserver(() => layoutGrid()).observe(gridContainerEl);
   gridToggleBtn = document.getElementById("grid-toggle-btn") as HTMLButtonElement;
   gridToggleBtn.addEventListener("click", () => setGridView(!gridViewActive));
   // Clicking the dimmed backdrop closes a zoomed card
@@ -2054,6 +2056,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (session) {
       // Session already exists in our map, just mark as running and switch to it
       session.isRunning = true;
+      // Every window gets this event. Only the main one follows it: a pop-out or
+      // the PR window keeps showing what the user opened it for.
+      if (isPopout) {
+        renderSessionList();
+        return;
+      }
       // JSON sessions have no PTY - building a terminal for one both wastes an
       // xterm instance and forces #terminal-container visible, which in grid
       // view leaves two flex:1 panes fighting for the window
@@ -2121,14 +2129,16 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   // A session was started by the backend without being asked from here: a PR
-  // review (Sync, webhook, Add PR) or an idle compact resuming a stopped
-  // session. Like remote-session-started, but it must not steal the main view.
+  // review (Sync, webhook, Add PR), a scheduled job, or an idle compact resuming
+  // a stopped session. Like remote-session-started, but it must not steal the main view.
   await listen<string>("pr-session-started", async (event) => {
     // Usually lands while remote-session-created is still loading the row
     const session = await adoptSessionFromDb(event.payload);
     if (!session) return;
     session.isRunning = true;
     session.hasBeenStarted = true;
+    // A pop-out only shows its own session: no need to load this one's history
+    if (popoutSessionId && session.id !== popoutSessionId) return;
     if (!chatSessions.has(session.id)) await initializeChatView(session);
     renderSessionList();
   });
@@ -3162,6 +3172,10 @@ async function initMobileMenuInfo(): Promise<void> {
 }
 
 async function switchToSession(sessionId: string) {
+  // A pop-out belongs to one session. Showing another there puts that chat, and
+  // its input, under the wrong window title.
+  if (popoutSessionId && sessionId !== popoutSessionId) return;
+
   // Opening a session takes it off the Later bar
   if (!isPopout && sessions.get(sessionId)?.later) bringBackFromLater(sessionId);
 
@@ -4498,7 +4512,10 @@ function refreshSessionTitles(): void {
     const session = card.dataset.sessionId ? sessions.get(card.dataset.sessionId) : undefined;
     if (!session) continue;
     const titleEl = card.querySelector(".grid-card-title");
-    if (titleEl && titleEl.textContent !== session.name) titleEl.textContent = session.name;
+    if (titleEl && titleEl.textContent !== session.name) {
+      titleEl.textContent = session.name;
+      titleEl.setAttribute("title", session.name);
+    }
     const subEl = card.querySelector<HTMLElement>(".grid-card-subtitle");
     if (subEl) {
       const sub = session.aiTitle ?? "";
@@ -5532,16 +5549,65 @@ function syncGridCards(): void {
     gridContainerEl.appendChild(empty);
   }
 
-  // Adaptive layout: fewer cards get bigger cells (1 fills the pane, 2 split
-  // it, 3-4 go 2x2); beyond that the auto-fit packing takes over
-  // Capped at 7, meaning "7 or more" - past that the auto-fit packing takes
-  // over and the exact count stops changing the layout.
-  gridContainerEl.dataset.count = String(Math.min(desired.length, 7));
+  layoutGrid();
 
   // Card set just changed - persist it. Closing a card on an already-stopped
   // session reaches here and nowhere else (no render follows), so the render
   // hook alone would miss it.
   saveOpenSessionsIfChanged();
+}
+
+const GRID_GAP = 14; // matches #grid-container's gap
+const GRID_MIN_CARD_WIDTH = 380;
+const GRID_GOOD_CARD_WIDTH = 440; // below this, another row beats narrower cards
+const GRID_MIN_CARD_HEIGHT = 300;
+
+/**
+ * Give every card a cell so the rows fill the pane: cards are spread as evenly
+ * as they go (7 -> 4 + 3, 8 -> 4 + 4) and each row takes the full width.
+ * More rows are added when cards would get narrow and they still fit on screen;
+ * past that, only when they'd drop below the minimum width, and the grid scrolls.
+ */
+function layoutGrid(): void {
+  if (!gridViewActive) return;
+  const cards = Array.from(gridContainerEl.querySelectorAll<HTMLElement>(".grid-card"));
+  const style = getComputedStyle(gridContainerEl);
+  const width = gridContainerEl.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  const height = gridContainerEl.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+  if (width <= 0 || height <= 0) return; // not shown yet; the resize observer calls back
+  const n = cards.length;
+  if (n === 0) {
+    gridContainerEl.style.gridTemplateColumns = "";
+    gridContainerEl.style.gridAutoRows = "";
+    return;
+  }
+
+  const cardWidth = (rows: number) => {
+    const cols = Math.ceil(n / rows);
+    return (width - GRID_GAP * (cols - 1)) / cols;
+  };
+  const rowsOnScreen = Math.max(1, Math.floor((height + GRID_GAP) / (GRID_MIN_CARD_HEIGHT + GRID_GAP)));
+  let rows = n <= 2 ? 1 : 2;
+  while (rows < n && cardWidth(rows) < (n > 2 && rows < rowsOnScreen ? GRID_GOOD_CARD_WIDTH : GRID_MIN_CARD_WIDTH)) rows++;
+
+  const visibleRows = Math.min(rows, rowsOnScreen);
+  const rowHeight = Math.max(GRID_MIN_CARD_HEIGHT, Math.floor((height - GRID_GAP * (visibleRows - 1)) / visibleRows));
+
+  // Rows hold either `most` or `most - 1` cards, fuller ones first. With
+  // most * (most - 1) tracks both kinds divide evenly.
+  const most = Math.ceil(n / rows);
+  const fullRows = n - rows * (most - 1);
+  const tracks = most * Math.max(1, most - 1);
+  gridContainerEl.style.gridTemplateColumns = `repeat(${tracks}, minmax(0, 1fr))`;
+  gridContainerEl.style.gridAutoRows = `${rowHeight}px`;
+  let i = 0;
+  for (let row = 0; row < rows; row++) {
+    const inRow = row < fullRows ? most : most - 1;
+    const span = tracks / inRow;
+    for (let col = 0; col < inRow; col++, i++) {
+      cards[i].style.gridArea = `${row + 1} / ${col * span + 1} / auto / span ${span}`;
+    }
+  }
 }
 
 /**
@@ -5612,7 +5678,7 @@ function createGridCard(session: Session): HTMLElement {
   card.innerHTML = `
     <div class="grid-card-header">
       <span class="status-dot"></span>
-      <span class="grid-card-title" title="Open full view">${escapeHtml(session.name)}</span>
+      <span class="grid-card-title">${escapeHtml(session.name)}</span>
       <span class="grid-card-subtitle">${escapeHtml(session.aiTitle ?? "")}</span>
       <span class="grid-card-model" title="Active model"></span>
       <span class="grid-card-cache"></span>
@@ -5625,6 +5691,8 @@ function createGridCard(session: Session): HTMLElement {
       ${isChat ? "" : `<div class="grid-card-terminal-note">Terminal session — open full view to interact.</div>`}
     </div>
   `;
+
+  card.querySelector(".grid-card-title")!.setAttribute("title", session.name);
 
   // Open the session in the normal single-session view
   card.querySelector(".grid-card-title")!.addEventListener("click", () => {
@@ -5656,7 +5724,7 @@ function createGridCard(session: Session): HTMLElement {
     gridPinned.delete(session.id);
     releaseGridCardDom(card);
     card.remove();
-    // Resync before the await so data-count matches the DOM immediately -
+    // Resync before the await so the layout matches the DOM immediately -
     // otherwise the layout briefly reflows to the stale count's rules while
     // the process is being stopped.
     syncGridCards();
@@ -6504,7 +6572,7 @@ async function handleSlashCommand(sessionId: string, command: string): Promise<b
         const settingsDefault = appSettings.default_model ? `Settings default: \`${appSettings.default_model}\`` : "No settings default (using CLI config)";
         addChatMessage(sessionId, {
           type: "system",
-          result: `**Current model:** ${activeModelName}${mismatchLine}\n${contextLine}\n${settingsDefault}\n\n**Usage:** \`/model <name>\`\n\n**Shortcuts:** \`opus\` (Opus 5.5, 1M), \`opus-200k\`, \`opus-5\`, \`fable\` (Fable 5.1, 1M), \`fable-200k\`, \`fable-5\`, \`sonnet\` (Sonnet 5.5), \`sonnet-5\`, \`haiku\`, \`opus-4.8\`, \`opus-4.7\`, \`opus-4.6\`, \`sonnet-4.6\`, \`default\`\n**Full IDs:** \`claude-opus-5-5[1m]\`, \`claude-opus-5-5\`, \`claude-opus-5[1m]\`, \`claude-fable-5-1[1m]\`, \`claude-fable-5[1m]\`, \`claude-opus-4-8[1m]\`, \`claude-sonnet-5-5\`, \`claude-sonnet-5\`, etc.\n**Reset:** \`/model default\` to use CLI default`,
+          result: `**Current model:** ${activeModelName}${mismatchLine}\n${contextLine}\n${settingsDefault}\n\n**Usage:** \`/model <name>\`\n\n**Shortcuts:** \`opus\` (Opus 5.6, 1M), \`opus-200k\`, \`opus-5.5\`, \`opus-5\`, \`fable\` (Fable 5.2, 1M), \`fable-200k\` (Fable 5.1), \`fable-5.1\`, \`fable-5\`, \`sonnet\` (Sonnet 5.6), \`sonnet-5.5\`, \`sonnet-5\`, \`haiku\`, \`opus-4.8\`, \`opus-4.7\`, \`opus-4.6\`, \`sonnet-4.6\`, \`default\`\n**Full IDs:** \`claude-opus-5-6\`, \`claude-fable-5-2\`, \`claude-opus-5-5[1m]\`, \`claude-opus-5-5\`, \`claude-opus-5[1m]\`, \`claude-fable-5-1[1m]\`, \`claude-fable-5[1m]\`, \`claude-opus-4-8[1m]\`, \`claude-sonnet-5-5\`, \`claude-sonnet-5\`, etc.\n**Reset:** \`/model default\` to use CLI default`,
         });
         return true;
       }
@@ -6541,8 +6609,9 @@ async function handleSlashCommand(sessionId: string, command: string): Promise<b
 
       // Map shorthand names to model IDs
       const MODEL_ALIASES: Record<string, string> = {
-        fable: "claude-fable-5-1[1m]",
-        "fable-1m": "claude-fable-5-1[1m]",
+        fable: "claude-fable-5-2",
+        "fable-1m": "claude-fable-5-2",
+        "fable-5.2": "claude-fable-5-2",
         "fable-200k": "claude-fable-5-1",
         "fable-5.1": "claude-fable-5-1[1m]",
         "fable-5": "claude-fable-5[1m]",
@@ -6570,7 +6639,7 @@ async function handleSlashCommand(sessionId: string, command: string): Promise<b
       // Update the command: remove existing --model flag if present, add new one
       // Match both quoted and unquoted model values
       let newCommand = session.command.replace(/\s*--model\s+'[^']*'/, "").replace(/\s*--model\s+\S+/, "");
-      newCommand = newCommand.replace("claude ", `claude --model '${modelId}' `);
+      newCommand = newCommand.replace(/claude(?=\s|$)/, `claude --model '${modelId}'`);
 
       session.command = newCommand;
       if (await switchModelLive(sessionId, modelId)) return true;
@@ -8858,6 +8927,7 @@ const MODEL_MAX_CONTEXT: Record<string, number> = {
   "claude-opus-5": 200000,
   "claude-sonnet-5-5": 1000000,
   "claude-sonnet-5": 1000000,
+  "claude-fable-5-2": 1000000,
   "claude-fable-5-1[1m]": 1000000,
   "claude-fable-5-1": 200000,
   "claude-fable-5[1m]": 1000000,

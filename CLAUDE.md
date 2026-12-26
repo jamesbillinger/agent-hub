@@ -124,6 +124,9 @@ pop-out, hides the sidebar and shows just that session.
 - The Rust side is shared, and process events are broadcast to every window,
   so a pop-out only renders. The main window stays the owner of one-time side
   effects: notifications, persisting lifecycle notices, MCP and pairing.
+- A pop-out never leaves its session: `switchToSession` ignores any other id
+  there. Listeners run in every window, so one that switches sessions must
+  return early when `isPopout`, or a scheduled job takes over every window.
 - A message typed in one window is echoed to the others via the
   `hub-local-message` event and persisted where it was typed.
 - Tauri JS listeners receive *targeted* emits too, so events meant for one

@@ -4305,50 +4305,12 @@ details.subagent-run.c5 { --run-color: #f7768e; }
 #grid-container {
   flex: 1;
   display: none;
-  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
-  grid-auto-rows: minmax(300px, calc(50vh - 34px - var(--later-bar-height, 0px) / 2));
+  /* Columns, row height and each card's cell come from layoutGrid() in main.ts */
   align-content: start;
   gap: 14px;
   padding: 50px 16px 16px;
   overflow-y: auto;
   background: var(--bg-primary);
-}
-
-/* Fewer cards -> bigger cells: 1 fills the pane, 2 split it, 3-4 go 2x2 */
-@media (min-width: 800px) {
-  #grid-container[data-count="1"] {
-    grid-template-columns: 1fr;
-  }
-  #grid-container[data-count="1"],
-  #grid-container[data-count="2"] {
-    grid-auto-rows: calc(100vh - 66px - var(--later-bar-height, 0px));
-  }
-  #grid-container[data-count="3"],
-  #grid-container[data-count="4"] {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-/* 5 and 6 want three across, so they only kick in once three cards can still
-   clear the 380px the auto-fit track uses as its minimum (3 x 380 + gaps). */
-@media (min-width: 1200px) {
-  /* 5 cards: 3 up top, 2 filling the width below. Six columns is the smallest
-     grid where a row of 3 and a row of 2 both divide evenly, so neither row
-     leaves a gap. */
-  #grid-container[data-count="5"] {
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-  }
-  #grid-container[data-count="5"] > .grid-card {
-    grid-column: span 2;
-  }
-  #grid-container[data-count="5"] > .grid-card:nth-child(n + 4) {
-    grid-column: span 3;
-  }
-
-  /* 6 cards: two even rows of three */
-  #grid-container[data-count="6"] {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
 }
 
 /* Zoomed card: near-fullscreen overlay on the same DOM */
@@ -4401,6 +4363,7 @@ details.subagent-run.c5 { --run-color: #f7768e; }
 }
 
 .grid-card-header {
+  container: grid-card-header / inline-size;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -4412,7 +4375,6 @@ details.subagent-run.c5 { --run-color: #f7768e; }
 .grid-card-title {
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 50%;
   font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
@@ -4488,7 +4450,11 @@ details.subagent-run.c5 { --run-color: #f7768e; }
 }
 
 .grid-card-status {
-  flex-shrink: 0;
+  /* Gives way long before the title does */
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
@@ -4707,7 +4673,8 @@ body.popout .chat-popout-btn {
 
 /* Grid card: Haiku subtitle beside the name, and a pop-out button */
 .grid-card-subtitle {
-  flex: 2;
+  /* Basis 0: gets only what the title leaves over, never shrinks it */
+  flex: 1 1 0;
   min-width: 0;
   font-size: 12px;
   color: var(--text-secondary);
@@ -4718,6 +4685,25 @@ body.popout .chat-popout-btn {
 }
 .grid-card-subtitle:empty {
   display: none;
+}
+
+/* The name is what tells cards apart, so in a narrow card everything else goes
+   first. The model is also in the card's footer, and the dot shows the status. */
+@container grid-card-header (max-width: 560px) {
+  .grid-card-model {
+    display: none;
+  }
+}
+@container grid-card-header (max-width: 480px) {
+  .grid-card-cache {
+    display: none;
+  }
+}
+@container grid-card-header (max-width: 440px) {
+  .grid-card-status,
+  .grid-card-subtitle {
+    display: none;
+  }
 }
 .grid-card-popout,
 .grid-card-later {

@@ -5666,7 +5666,8 @@ fn fire_job(job: &ScheduledJob) {
             };
             if save_session(session.clone()).is_err() { return; }
             let _ = app.emit("remote-session-created", serde_json::json!({
-                "session": { "id": &id, "name": &session_name, "agent_type": "claude-json", "working_dir": &working_dir }
+                "session": { "id": &id, "name": &session_name, "agent_type": "claude-json", "working_dir": &working_dir },
+                "quiet": true
             }));
             id
         }
@@ -5689,7 +5690,8 @@ fn fire_job(job: &ScheduledJob) {
     if spawn_json_process(app.clone(), session_id.clone(), command, Some(working_dir), None, Some(false), None).is_err() {
         return;
     }
-    let _ = app.emit("remote-session-started", session_id.clone());
+    // The quiet variant: a job must not take over whatever the user is looking at
+    let _ = app.emit("pr-session-started", session_id.clone());
     std::thread::sleep(std::time::Duration::from_secs(2));
 
     // Send prompt as stream-json, framed with whatever the last run chose to keep
