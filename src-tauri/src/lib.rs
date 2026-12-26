@@ -100,6 +100,57 @@ fn owns_session_slot(session_id: &str, child_id: u32) -> bool {
         .map_or(true, |p| p.child_id == child_id)
 }
 
+/// Sessions with a spawn under way, before the child is in JSON_PROCESSES.
+#[cfg(not(target_os = "ios"))]
+static JSON_SPAWNING: Lazy<Mutex<std::collections::HashSet<String>>> =
+    Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// Holds a session's place in JSON_SPAWNING until the spawn succeeds or fails.
+#[cfg(not(target_os = "ios"))]
+struct SpawnClaim(String);
+
+#[cfg(not(target_os = "ios"))]
+impl SpawnClaim {
+    /// None when the session already has a live process or one is starting. A
+    /// second process on the same conversation would leave the first running
+    /// with nothing able to reach or stop it.
+    fn take(session_id: &str) -> Option<Self> {
+        let mut spawning = JSON_SPAWNING.lock();
+        if json_process_alive(session_id) || !spawning.insert(session_id.to_string()) {
+            return None;
+        }
+        Some(SpawnClaim(session_id.to_string()))
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+impl Drop for SpawnClaim {
+    fn drop(&mut self) {
+        JSON_SPAWNING.lock().remove(&self.0);
+    }
+}
+
+/// Whether the session's registered process still exists. An exited one stays
+/// registered while its last messages are saved, and mustn't block a restart.
+#[cfg(not(target_os = "ios"))]
+fn json_process_alive(session_id: &str) -> bool {
+    JSON_PROCESSES
+        .lock()
+        .get(session_id)
+        .is_some_and(|p| p.child_id != 0 && unsafe { libc::kill(p.child_id as i32, 0) } == 0)
+}
+
+/// Sessions with a live process, so a window that opens later (a pop-out, a
+/// reload) knows what is already running instead of assuming nothing is.
+#[cfg(not(target_os = "ios"))]
+#[tauri::command]
+fn list_running_sessions() -> Vec<String> {
+    let json: Vec<String> = JSON_PROCESSES.lock().keys().cloned().collect();
+    let mut ids: Vec<String> = json.into_iter().filter(|id| json_process_alive(id)).collect();
+    ids.extend(PTY_SESSIONS.lock().keys().cloned());
+    ids
+}
+
 /// Per-session count of completed turns (`result` lines seen on stdout), and
 /// whether a turn is in flight. The interrupt fallback compares the count
 /// before and after asking the CLI to stop, to tell a stopped turn from a
@@ -626,6 +677,10 @@ struct PtyOutput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct WindowState {
+    /// Geometry is in logical pixels. False in files written before this field,
+    /// which hold physical pixels and doubled the window on a Retina screen.
+    #[serde(default)]
+    logical: bool,
     width: Option<u32>,
     height: Option<u32>,
     x: Option<i32>,
@@ -2985,6 +3040,12 @@ fn spawn_json_process(
     use std::sync::mpsc;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::process::Command;
+
+    let Some(_claim) = SpawnClaim::take(&session_id) else {
+        // The caller's view was stale; tell every window it is running
+        let _ = app.emit("json-process-started", serde_json::json!({ "session_id": session_id }));
+        return Ok(());
+    };
 
     // Build the command with resume flag if needed
     let mut cmd_str = command;
@@ -6954,6 +7015,7 @@ pub fn run() {
             update_scheduled_job,
             delete_scheduled_job,
             interrupt_json_process,
+            list_running_sessions,
             send_control_request,
             kill_json_process,
             load_sessions,
@@ -7196,6 +7258,25 @@ mod tests {
             !owns_session_slot(sid, 1234),
             "old child 1234 must not tear down replacement 5678's handle"
         );
+        JSON_PROCESSES.lock().remove(sid);
+    }
+
+    /// Two processes on one conversation is how a session ended up talking to a
+    /// stale copy of itself.
+    #[test]
+    fn a_running_session_cannot_be_spawned_twice() {
+        let sid = "sess-spawn-twice";
+        let first = SpawnClaim::take(sid).expect("nothing running yet");
+        assert!(SpawnClaim::take(sid).is_none(), "a spawn is already under way");
+        drop(first);
+        register(sid, std::process::id());
+        assert!(SpawnClaim::take(sid).is_none(), "its process is alive");
+
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        register(sid, dead);
+        assert!(SpawnClaim::take(sid).is_some(), "an exited process must not block a restart");
         JSON_PROCESSES.lock().remove(sid);
     }
 

@@ -132,6 +132,12 @@ pop-out, hides the sidebar and shows just that session.
 - Tauri JS listeners receive *targeted* emits too, so events meant for one
   window (`menu-event`, `mcp-execute`) carry a `window` label in the payload
   and the frontend filters on it.
+- One process per session: `spawn_json_process` does nothing when the session
+  already has a live one, and each window asks `list_running_sessions` at load.
+  Without both, a window opened mid-run starts a second Claude on the same
+  conversation and the first runs on, unreachable.
+- Window geometry is saved in logical pixels (`logical: true` in
+  `window_state.json`); displays can have different scales.
 - Pop-out geometry is stored under `popouts` in `window_state.json` (owned by
   Rust; the main window's save never overwrites it) and reopened on launch.
   Closing a pop-out forgets it; quitting keeps it.

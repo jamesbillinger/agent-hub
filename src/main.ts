@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, emit } from "@tauri-apps/api/event";
-import { getCurrentWindow, LogicalPosition, LogicalSize, type Theme } from "@tauri-apps/api/window";
+import { availableMonitors, getCurrentWindow, LogicalPosition, LogicalSize, type Theme } from "@tauri-apps/api/window";
 
 // ---- Pop-out windows -------------------------------------------------------
 //
@@ -595,6 +595,7 @@ interface WindowState {
   height?: number;
   x?: number;
   y?: number;
+  logical?: boolean; // geometry is in logical pixels; older files hold physical ones
   sidebar_width?: number;
   active_session_id?: string | null;
   open_session_ids?: string[];
@@ -1805,7 +1806,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     // real assistant turn proves which model is actually answering.
     if (message.type === "system" && message.subtype === "init") {
       noteResolvedModel(session_id, message.model, false);
-    } else if (message.type === "assistant") {
+    } else if (message.type === "assistant" && !message.parent_tool_use_id) {
+      // A subagent's turns say nothing about the session's own model
       noteResolvedModel(session_id, message.message?.model, true, refusalFallbackOf(message));
     }
 
@@ -2658,6 +2660,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 async function loadSavedSessions() {
   try {
     const savedSessions: SessionData[] = await invoke("load_sessions");
+    // A window opened (or reloaded) mid-run starts with sessions already going
+    const running = new Set(await invoke<string[]>("list_running_sessions").catch(() => []));
     for (const data of savedSessions) {
       const session: Session = {
         id: data.id,
@@ -2666,7 +2670,7 @@ async function loadSavedSessions() {
         command: data.command,
         workingDir: data.working_dir,
         createdAt: new Date(data.created_at),
-        isRunning: false,
+        isRunning: running.has(data.id),
         claudeSessionId: data.claude_session_id || undefined,
         // If the session has a claudeSessionId saved, it has been started before
         // This ensures we use --resume when restarting
@@ -11529,16 +11533,52 @@ async function loadWindowState(): Promise<void> {
     }
 
     // Apply window size and position
-    const win = getCurrentWindow();
-    if (state.width && state.height) {
-      await win.setSize(new LogicalSize(state.width, state.height));
-    }
-    if (state.x !== undefined && state.y !== undefined) {
-      await win.setPosition(new LogicalPosition(state.x, state.y));
-    }
+    if (state.width && state.height) await restoreMainGeometry(state);
   } catch (err) {
-    console.error("Failed to load window state:", err);
+    console.error("Failed to load window state:", err)
   }
+  mainGeometryRestored = true;
+  // Resizes are caught by the window's own resize event; moves have none
+  await getCurrentWindow().onMoved(debouncedSaveWindowState);
+}
+
+// Saving before the restore would overwrite the saved geometry with the default
+let mainGeometryRestored = false;
+
+/** Put the main window back where it was, unless that screen is gone. */
+async function restoreMainGeometry(state: WindowState): Promise<void> {
+  const win = getCurrentWindow();
+  const monitors = await availableMonitors();
+  // Physical pixels are in the scale of the screen the window was on
+  const savedOn = monitors.find((m) => state.x != null && state.y != null
+    && state.x >= m.position.x && state.x < m.position.x + m.size.width
+    && state.y >= m.position.y && state.y < m.position.y + m.size.height);
+  const unit = state.logical ? 1 : savedOn?.scaleFactor ?? (await win.scaleFactor());
+  let width = Math.round(state.width! / unit);
+  let height = Math.round(state.height! / unit);
+  const x = state.x == null ? null : Math.round(state.x / unit);
+  const y = state.y == null ? null : Math.round(state.y / unit);
+
+  const screens = monitors.map((m) => ({
+    x: m.position.x / m.scaleFactor,
+    y: m.position.y / m.scaleFactor,
+    w: m.size.width / m.scaleFactor,
+    h: m.size.height / m.scaleFactor,
+  }));
+  // Reachable means a usable stretch of the title bar is on some screen
+  const visible = (s: (typeof screens)[number]) => x === null || y === null ? 0
+    : y >= s.y - 5 && y < s.y + s.h - 40 ? Math.min(x + width, s.x + s.w) - Math.max(x, s.x) : 0;
+  const screen = screens.slice().sort((a, b) => visible(b) - visible(a))[0];
+  const reachable = !!screen && visible(screen) >= 120;
+
+  // A window moved to another screen, or saved by a version that doubled its
+  // size, may be larger than the screen it lands on
+  if (screen && (!reachable || !state.logical)) {
+    width = Math.min(width, screen.w);
+    height = Math.min(height, screen.h);
+  }
+  await win.setSize(new LogicalSize(width, height));
+  if (reachable) await win.setPosition(new LogicalPosition(x!, y!));
 }
 
 /**
@@ -11619,17 +11659,20 @@ async function restoreOpenSessions(): Promise<void> {
  */
 async function saveWindowState(): Promise<void> {
   if (isPopout) return; // pop-out geometry is saved by enterPopoutMode()
+  if (!mainGeometryRestored) return;
   try {
     const win = getCurrentWindow();
+    const scale = await win.scaleFactor();
     const size = await win.innerSize();
     const position = await win.outerPosition();
     const sidebarWidth = sidebarEl ? parseInt(sidebarEl.style.width) || sidebarEl.offsetWidth : 250;
 
     const state: WindowState = {
-      width: size.width,
-      height: size.height,
-      x: position.x,
-      y: position.y,
+      logical: true,
+      width: Math.round(size.width / scale),
+      height: Math.round(size.height / scale),
+      x: Math.round(position.x / scale),
+      y: Math.round(position.y / scale),
       sidebar_width: sidebarWidth,
       // A resize or sidebar drag can land before the restore has run; carry the
       // stored working set through rather than clobbering it with an empty one
