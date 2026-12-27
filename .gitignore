@@ -43,3 +43,5 @@ TAURI_MCP_DEBUG_NOTES.md
 tauri-mcp-wrapper.sh
 setup-secrets.sh
 REMOTE_ACCESS.md
+CLAUDE.local.md
+docs/pr-review-plan.md

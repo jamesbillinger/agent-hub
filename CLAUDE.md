@@ -11,10 +11,6 @@ The release workflow triggers on tag pushes matching `v*` (e.g., `v0.1.45`).
 
 That's it! The GitHub Actions workflow will build, sign, notarize, and create the release.
 
-Releases are published to the public repo `jamesbillinger/agent-hub-public`, which
-the in-app updater reads, using the `RELEASES_TOKEN` secret. When that token
-expires the workflow fails in its first step.
-
 ## Project Structure
 
 - `src-tauri/` - Rust backend (Tauri app)
@@ -176,7 +172,7 @@ date logic are in `src/later.ts`; the bar and state changes are in `src/main.ts`
 ## PR Reviews
 
 GitHub PRs in owned repos each get their own chat session; design and status in
-[docs/pr-review-plan.md](docs/pr-review-plan.md). Backend `src-tauri/src/pr_review.rs`,
+`docs/pr-review-plan.md` (local only, git-ignored). Backend `src-tauri/src/pr_review.rs`,
 window `src/pr-window.ts`, skill `~/.claude-work/skills/pr-review/SKILL.md`.
 
 - The skill must be in the config dir the app launches Claude with: prod
@@ -235,15 +231,9 @@ session card. See `maybe_generate_session_title` in `src-tauri/src/lib.rs`.
 
 ## Remote Access & Teams Webhook
 
-`agent.billinger.me` and the Power Automate → Teams issue pipeline share one
-network path: DNS → FortiGate → haproxy on `10.30.90.202` → this Mac at
-`10.30.90.201:3847`. **If both break at once, it's the shared path, not two
-bugs** — most likely this Mac lost its `.201` DHCP reservation because macOS
-Private Wi-Fi Address randomized the MAC the reservation is keyed to.
-
-See [REMOTE_ACCESS.md](REMOTE_ACCESS.md) for the full topology, the FortiGate
-reservations, an ordered diagnostic script, and the webhook auth gotcha (the
-shipped handler skips auth entirely when the secret env var is unset).
+Details of this network are in `CLAUDE.local.md` and `REMOTE_ACCESS.md`. This
+repo is public: keep hostnames, addresses and work details in those files, which
+git ignores.
 
 ## Debugging
 

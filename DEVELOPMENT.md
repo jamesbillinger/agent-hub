@@ -74,7 +74,7 @@ The Tauri signing keypair is stored at:
 
 The app checks for updates from:
 ```
-https://github.com/jamesbillinger/agent-hub-public/releases/latest/download/latest.json
+https://github.com/jamesbillinger/agent-hub/releases/latest/download/latest.json
 ```
 
 Update behavior:
