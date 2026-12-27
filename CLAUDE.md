@@ -11,6 +11,10 @@ The release workflow triggers on tag pushes matching `v*` (e.g., `v0.1.45`).
 
 That's it! The GitHub Actions workflow will build, sign, notarize, and create the release.
 
+Releases are published to the public repo `jamesbillinger/agent-hub-public`, which
+the in-app updater reads, using the `RELEASES_TOKEN` secret. When that token
+expires the workflow fails in its first step.
+
 ## Project Structure
 
 - `src-tauri/` - Rust backend (Tauri app)

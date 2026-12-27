@@ -50,7 +50,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEZBREY2RkNCQjhFMkM2QUQKUldTdHh1SzR5Mi9mK3JlajhGUDJoU29MMHVuVm1ySWNvQjZYclZCYjdrOERjUWVBU2F6Q2dqNDAK",
       "endpoints": [
-        "https://github.com/jamesbillinger/agent-hub/releases/latest/download/latest.json"
+        "https://github.com/jamesbillinger/agent-hub-public/releases/latest/download/latest.json"
       ]
     }
   }
