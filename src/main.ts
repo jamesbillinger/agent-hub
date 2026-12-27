@@ -2196,6 +2196,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   // Listen for successful pairing (hide modal)
   await listen("device-paired", () => {
     hidePairingModal();
+    void loadPairedDevices();
   });
 
   // Listen for MCP execute requests from the HTTP API
@@ -10491,6 +10492,7 @@ async function showSettingsModal(): Promise<void> {
   settingsActiveSessionsGroupCheckbox.checked = appSettings.show_active_sessions_group ?? true;
   settingsAiTitlesCheckbox.checked = appSettings.ai_titles_enabled ?? true;
   void loadPrWatchSettings();
+  void loadPairedDevices();
   settingsPromptSuggestionsCheckbox.checked = appSettings.prompt_suggestions_enabled ?? true;
   (document.getElementById("settings-idle-compact") as HTMLInputElement).checked = appSettings.idle_compact_enabled ?? true;
   (document.getElementById("settings-idle-compact-min") as HTMLInputElement).value =
@@ -10634,6 +10636,44 @@ interface PrWatchConfig {
 }
 let prWatchLoaded: PrWatchConfig | null = null;
 const prWatchInput = (id: string) => document.getElementById(id) as HTMLInputElement;
+
+async function loadPairedDevices(): Promise<void> {
+  const listEl = document.getElementById("settings-paired-devices")!;
+  try {
+    const devices = await invoke<{ id: string; name: string; paired_at: string }[]>("list_paired_devices");
+    listEl.replaceChildren(...devices.map((device) => {
+      const row = document.createElement("div");
+      row.className = "scheduled-job-item";
+      const info = document.createElement("div");
+      info.className = "job-info";
+      const name = document.createElement("div");
+      name.className = "job-name";
+      name.textContent = device.name;
+      const meta = document.createElement("div");
+      meta.className = "job-meta";
+      meta.textContent = `Paired ${new Date(device.paired_at).toLocaleString()}`;
+      info.append(name, meta);
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "danger-btn";
+      remove.textContent = "Remove";
+      remove.addEventListener("click", async () => {
+        if (!(await confirm(`Remove "${device.name}"? It will need to pair again.`))) return;
+        try {
+          await invoke("remove_paired_device", { id: device.id });
+        } catch (err) {
+          console.error("Failed to remove device:", err);
+        }
+        await loadPairedDevices();
+      });
+      row.append(info, remove);
+      return row;
+    }));
+    if (devices.length === 0) listEl.textContent = "No paired devices";
+  } catch (err) {
+    console.error("Failed to load paired devices:", err);
+  }
+}
 
 async function loadPrWatchSettings(): Promise<void> {
   prWatchLoaded = null;
@@ -12101,8 +12141,8 @@ async function loadScheduledJobs() {
     item.dataset.id = job.id;
     item.innerHTML = `
       <div class="job-info">
-        <div class="job-name">${job.name}</div>
-        <div class="job-meta"><code>${job.cron_expr}</code> · next ${formatNextRun(job.next_run_at)}${job.last_run_at ? ' · last ran ' + new Date(job.last_run_at).toLocaleString() : ''}</div>
+        <div class="job-name">${escapeHtml(job.name)}</div>
+        <div class="job-meta"><code>${escapeHtml(job.cron_expr)}</code> · next ${formatNextRun(job.next_run_at)}${job.last_run_at ? ' · last ran ' + new Date(job.last_run_at).toLocaleString() : ''}</div>
       </div>
       <div class="job-actions">
         <label class="job-toggle" title="${job.enabled ? 'Enabled' : 'Disabled'}">

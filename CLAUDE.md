@@ -66,6 +66,18 @@ The pairing code appears in the desktop app's terminal output when requested.
 4. On success, mobile receives an auth token stored in localStorage
 5. Subsequent requests include the token in the Authorization header
 
+The server is reachable from the internet, so:
+
+- `/api/ws/mobile` signs in with its first message. A socket joins
+  `MOBILE_CLIENTS` (and so receives broadcasts) only after that; one that fails
+  or stays silent for 5s is closed. There is no "no devices paired" exception.
+- Phones get `phone_session()`, never `SessionData`, which holds the launch
+  command, env vars and Claude session id.
+- Removing a device (Settings → Paired Devices) closes its open sockets via
+  `token_removed`; a new socket route has to select on it too.
+- PIN and pairing guesses go through `GuessLimiter`. All outside visitors share
+  one address there, see REMOTE_ACCESS.md.
+
 ## MCP Integration
 
 The `agent-hub` MCP server allows Claude Code to interact with the Agent Hub app.

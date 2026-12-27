@@ -238,15 +238,87 @@ static PAIRED_DEVICES: Lazy<Mutex<HashMap<String, PairedDevice>>> =
 static MCP_HTTP_RESULTS: Lazy<Mutex<HashMap<String, Option<String>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-// PIN authentication: Rate limiting (IP -> (attempts, last_attempt_time))
-static PIN_RATE_LIMIT: Lazy<Mutex<HashMap<String, (u32, std::time::Instant)>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+// Wrong-guess limits for the two sign-in endpoints that need no token. Both
+// secrets are short, so without these they could simply be enumerated.
+static PIN_GUESSES: Lazy<Mutex<GuessLimiter>> = Lazy::new(Default::default);
+static PAIR_GUESSES: Lazy<Mutex<GuessLimiter>> = Lazy::new(Default::default);
 
-// Pairing: Rate limiting (IP -> (attempts, last_attempt_time)). The pairing code
-// is only six digits, so without this an attacker holding a pairing_id can walk
-// the whole keyspace inside the code's five-minute lifetime.
-static PAIR_RATE_LIMIT: Lazy<Mutex<HashMap<String, (u32, std::time::Instant)>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+const GUESS_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const GUESSES_PER_ADDRESS: u32 = 5;
+const GUESSES_OVERALL: u32 = 20;
+
+/// Counts guesses per address and across all of them.
+///
+/// Everyone coming through haproxy shares one address: Docker hides the real
+/// one from haproxy itself, so there is no forwarded address worth trusting.
+/// That shared limit runs out well before the overall one, which leaves sign-in
+/// from the local network working while strangers guess from outside.
+#[derive(Default)]
+struct GuessLimiter {
+    by_address: HashMap<String, (u32, std::time::Instant)>,
+    overall: Option<(u32, std::time::Instant)>,
+}
+
+impl GuessLimiter {
+    /// Count a guess before it is checked, so parallel ones can't slip past.
+    /// Err is how long until the next guess is allowed.
+    fn begin(&mut self, address: &str, now: std::time::Instant) -> Result<(), std::time::Duration> {
+        let left = |last: std::time::Instant| GUESS_WINDOW.saturating_sub(now.duration_since(last));
+        self.by_address.retain(|_, (_, last)| !left(*last).is_zero());
+        self.overall = self.overall.filter(|(_, last)| !left(*last).is_zero());
+
+        let own = self.by_address.get(address).copied().unwrap_or((0, now));
+        let all = self.overall.unwrap_or((0, now));
+        if own.0 >= GUESSES_PER_ADDRESS {
+            return Err(left(own.1));
+        }
+        if all.0 >= GUESSES_OVERALL {
+            return Err(left(all.1));
+        }
+        self.by_address.insert(address.to_string(), (own.0 + 1, now));
+        self.overall = Some((all.0 + 1, now));
+        Ok(())
+    }
+
+    /// The guess was right: it doesn't count, and neither do that address's misses.
+    fn succeeded(&mut self, address: &str) {
+        if let Some((misses, _)) = self.by_address.remove(address) {
+            if let Some((all, _)) = self.overall.as_mut() {
+                *all = all.saturating_sub(misses);
+            }
+        }
+    }
+}
+
+fn too_many_guesses(wait: std::time::Duration) -> axum::response::Response {
+    (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({
+        "error": "rate_limited",
+        "message": format!("Too many attempts. Try again in {} minutes.", wait.as_secs() / 60 + 1)
+    }))).into_response()
+}
+
+// Fires when a paired device is removed, so its open connections can close
+static DEVICE_REMOVED: Lazy<tokio::sync::broadcast::Sender<()>> =
+    Lazy::new(|| tokio::sync::broadcast::channel(16).0);
+
+/// Resolves once `token` stops being accepted.
+#[cfg(not(target_os = "ios"))]
+async fn token_removed(token: String) {
+    let mut removed = DEVICE_REMOVED.subscribe();
+    while token_is_authorized(&token) {
+        let _ = removed.recv().await;
+    }
+}
+
+// How long a phone connection may stay open without signing in, and how many
+// may be waiting to at once
+#[cfg(not(target_os = "ios"))]
+const MOBILE_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(not(target_os = "ios"))]
+const MOBILE_MAX_WAITING: usize = 64;
+#[cfg(not(target_os = "ios"))]
+static MOBILE_WAITING: Lazy<Arc<tokio::sync::Semaphore>> =
+    Lazy::new(|| Arc::new(tokio::sync::Semaphore::new(MOBILE_MAX_WAITING)));
 
 // Token for same-machine tooling (the MCP bridge, scripts). Written to a 0600
 // file at startup so local callers can authenticate without pairing.
@@ -289,6 +361,8 @@ static SESSION_MESSAGES_SAVED: Lazy<Mutex<HashMap<String, usize>>> =
 static SESSION_MESSAGES_DIRTY: Lazy<Mutex<std::collections::HashSet<String>>> =
     Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
 
+/// A signed-in phone. Anything in MOBILE_CLIENTS receives broadcasts, so a
+/// connection must only be added after its token has been checked.
 #[cfg(not(target_os = "ios"))]
 struct MobileClient {
     sender: MobileSender,
@@ -343,10 +417,33 @@ fn broadcast_processing_status(session_id: &str, processing: bool) {
     broadcast_to_mobile_clients(&msg);
 }
 
+/// What a phone is told about a session. An explicit list, so a new SessionData
+/// field stays on this Mac until someone decides otherwise. The launch command,
+/// environment variables and Claude session id are left out on purpose.
+fn phone_session(s: &SessionData) -> serde_json::Value {
+    serde_json::json!({
+        "id": s.id,
+        "name": s.name,
+        "created_at": s.created_at,
+        "agent_type": s.agent_type,
+        "working_dir": s.working_dir,
+        "sort_order": s.sort_order,
+        "folder_id": s.folder_id,
+        "ai_title": s.ai_title,
+    })
+}
+
+fn phone_session_with_status(s: &SessionData, running: bool) -> serde_json::Value {
+    let mut record = phone_session(s);
+    record["running"] = running.into();
+    record
+}
+
 /// Broadcast that a session was created
 #[cfg(not(target_os = "ios"))]
 fn broadcast_session_created(session: &SessionData) {
-    broadcast_session_event("session_created", serde_json::json!(session));
+    let session = phone_session(session);
+    broadcast_session_event("session_created", session.clone());
 
     // Also broadcast to all mobile clients
     let msg = serde_json::json!({
@@ -374,7 +471,8 @@ fn broadcast_session_deleted(session_id: &str) {
 /// Broadcast that a session was updated
 #[cfg(not(target_os = "ios"))]
 fn broadcast_session_updated(session: &SessionData) {
-    broadcast_session_event("session_updated", serde_json::json!(session));
+    let session = phone_session(session);
+    broadcast_session_event("session_updated", session.clone());
 
     // Also broadcast to all mobile clients
     let msg = serde_json::json!({
@@ -402,55 +500,6 @@ fn broadcast_to_session_subscribers(session_id: &str, msg: &str) {
             let _ = client.sender.send(msg.to_string());
         }
     }
-}
-
-/// Broadcast session list to all mobile clients
-#[cfg(not(target_os = "ios"))]
-fn broadcast_session_list_to_mobile() {
-    let sessions = load_sessions().unwrap_or_default();
-    let json_running: std::collections::HashSet<String> = {
-        let broadcasters = JSON_BROADCASTERS.lock();
-        broadcasters.keys().cloned().collect()
-    };
-    let pty_running: std::collections::HashSet<String> = {
-        let pty_sessions = PTY_SESSIONS.lock();
-        pty_sessions.keys().cloned().collect()
-    };
-
-    let sessions_with_status: Vec<serde_json::Value> = sessions.iter().map(|s| {
-        let running = json_running.contains(&s.id) || pty_running.contains(&s.id);
-        serde_json::json!({
-            "id": s.id,
-            "name": s.name,
-            "created_at": s.created_at,
-            "agent_type": s.agent_type,
-            "working_dir": s.working_dir,
-            "folder_id": s.folder_id,
-            "ai_title": s.ai_title,
-            "running": running,
-        })
-    }).collect();
-
-    let folders_data: Vec<serde_json::Value> = load_folders().unwrap_or_default().into_iter().map(|f| {
-        serde_json::json!({
-            "id": f.id,
-            "name": f.name,
-            "sort_order": f.sort_order,
-            "collapsed": f.collapsed,
-        })
-    }).collect();
-
-    let settings = load_app_settings().unwrap_or_default();
-    let msg = serde_json::json!({
-        "type": "session_list",
-        "sessions": sessions_with_status,
-        "folders": folders_data,
-        "settings": {
-            "show_active_sessions_group": settings.show_active_sessions_group
-        }
-    }).to_string();
-
-    broadcast_to_mobile_clients(&msg);
 }
 
 /// Load session messages from DB into the in-memory SESSION_MESSAGES buffer.
@@ -1335,6 +1384,27 @@ fn delete_paired_device_db(token: &str) -> Result<(), String> {
     let conn = DB_CONNECTION.lock();
     conn.execute("DELETE FROM paired_devices WHERE token = ?1", params![token])
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Phones and browsers that can sign in, newest first. Never includes tokens.
+#[tauri::command]
+fn list_paired_devices() -> Vec<PairedDevice> {
+    let mut devices: Vec<_> = PAIRED_DEVICES.lock().values().cloned().collect();
+    devices.sort_by(|a, b| b.paired_at.cmp(&a.paired_at));
+    devices
+}
+
+/// Stop accepting a device and close whatever connections it has open.
+#[tauri::command]
+fn remove_paired_device(id: String) -> Result<(), String> {
+    let token = PAIRED_DEVICES.lock().iter()
+        .find(|(_, d)| d.id == id)
+        .map(|(token, _)| token.clone())
+        .ok_or("Device not found")?;
+    delete_paired_device_db(&token)?;
+    PAIRED_DEVICES.lock().remove(&token);
+    let _ = DEVICE_REMOVED.send(());
     Ok(())
 }
 
@@ -4738,27 +4808,6 @@ async fn api_pair(
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<SocketAddr>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    // Same 5-per-15-minutes budget as PIN login. The code is six digits and
-    // lives for five minutes, so an unthrottled caller holding a pairing_id can
-    // simply enumerate it.
-    let client_ip = addr.ip().to_string();
-    {
-        let mut rate_limits = PAIR_RATE_LIMIT.lock();
-        if let Some((attempts, last_time)) = rate_limits.get(&client_ip) {
-            let elapsed = last_time.elapsed();
-            if elapsed < std::time::Duration::from_secs(900) && *attempts >= 5 {
-                let remaining = 900 - elapsed.as_secs();
-                return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({
-                    "error": "rate_limited",
-                    "message": format!("Too many attempts. Try again in {} minutes.", remaining / 60 + 1)
-                }))).into_response();
-            }
-            if elapsed >= std::time::Duration::from_secs(900) {
-                rate_limits.remove(&client_ip);
-            }
-        }
-    }
-
     let pairing_id = body.get("pairing_id").and_then(|v| v.as_str());
     let code = body.get("code").and_then(|v| v.as_str());
     let device_name = body.get("device_name").and_then(|v| v.as_str()).unwrap_or("Mobile Device");
@@ -4770,6 +4819,13 @@ async fn api_pair(
             "message": "pairing_id and code are required"
         }))).into_response(),
     };
+
+    // The code is six digits and lives for five minutes, so an unthrottled
+    // caller holding a pairing_id could simply enumerate it.
+    let address = addr.ip().to_string();
+    if let Err(wait) = PAIR_GUESSES.lock().begin(&address, std::time::Instant::now()) {
+        return too_many_guesses(wait);
+    }
 
     // Verify the code
     let valid = {
@@ -4784,12 +4840,6 @@ async fn api_pair(
     };
 
     if !valid {
-        let mut rate_limits = PAIR_RATE_LIMIT.lock();
-        let entry = rate_limits.entry(client_ip.clone()).or_insert((0, std::time::Instant::now()));
-        entry.0 += 1;
-        entry.1 = std::time::Instant::now();
-        drop(rate_limits);
-
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({
             "error": "invalid_code",
             "message": "Invalid or expired pairing code"
@@ -4801,10 +4851,7 @@ async fn api_pair(
         let mut requests = PAIRING_REQUESTS.lock();
         requests.remove(pairing_id);
     }
-    {
-        let mut rate_limits = PAIR_RATE_LIMIT.lock();
-        rate_limits.remove(&client_ip);
-    }
+    PAIR_GUESSES.lock().succeeded(&address);
 
     // Generate token and store device
     let token = generate_token();
@@ -4853,27 +4900,6 @@ async fn api_pin_login(
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<SocketAddr>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    let client_ip = addr.ip().to_string();
-
-    // Rate limiting: 5 attempts per 15 minutes
-    {
-        let mut rate_limits = PIN_RATE_LIMIT.lock();
-        if let Some((attempts, last_time)) = rate_limits.get(&client_ip) {
-            let elapsed = last_time.elapsed();
-            if elapsed < std::time::Duration::from_secs(900) && *attempts >= 5 {
-                let remaining = 900 - elapsed.as_secs();
-                return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({
-                    "error": "rate_limited",
-                    "message": format!("Too many attempts. Try again in {} minutes.", remaining / 60 + 1)
-                }))).into_response();
-            }
-            // Reset if 15 minutes have passed
-            if elapsed >= std::time::Duration::from_secs(900) {
-                rate_limits.remove(&client_ip);
-            }
-        }
-    }
-
     let pin = match body.get("pin").and_then(|v| v.as_str()) {
         Some(p) => p,
         None => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
@@ -4884,36 +4910,27 @@ async fn api_pin_login(
 
     let device_name = body.get("device_name").and_then(|v| v.as_str()).unwrap_or("Mobile Device (PIN)");
 
-    // Load settings and check PIN
     let settings = load_app_settings().unwrap_or_default();
-    let valid = match &settings.remote_pin {
-        Some(configured_pin) => configured_pin == pin,
-        None => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+    let Some(configured_pin) = settings.remote_pin else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
             "error": "pin_not_configured",
             "message": "PIN authentication is not configured"
-        }))).into_response(),
+        }))).into_response();
     };
 
-    if !valid {
-        // Record failed attempt
-        {
-            let mut rate_limits = PIN_RATE_LIMIT.lock();
-            let entry = rate_limits.entry(client_ip).or_insert((0, std::time::Instant::now()));
-            entry.0 += 1;
-            entry.1 = std::time::Instant::now();
-        }
+    let address = addr.ip().to_string();
+    if let Err(wait) = PIN_GUESSES.lock().begin(&address, std::time::Instant::now()) {
+        return too_many_guesses(wait);
+    }
 
+    if !constant_time_eq(configured_pin.as_bytes(), pin.as_bytes()) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({
             "error": "invalid_pin",
             "message": "Invalid PIN"
         }))).into_response();
     }
 
-    // Clear rate limit on success
-    {
-        let mut rate_limits = PIN_RATE_LIMIT.lock();
-        rate_limits.remove(&addr.ip().to_string());
-    }
+    PIN_GUESSES.lock().succeeded(&address);
 
     // Generate token and store device
     let token = generate_token();
@@ -5053,21 +5070,9 @@ async fn api_list_sessions(_headers: axum::http::HeaderMap) -> impl IntoResponse
             };
 
             // Add running status to each session
-            let sessions_with_status: Vec<serde_json::Value> = sessions.into_iter().map(|s| {
+            let sessions_with_status: Vec<serde_json::Value> = sessions.iter().map(|s| {
                 let is_running = pty_running_ids.contains(&s.id) || json_running_ids.contains(&s.id);
-                serde_json::json!({
-                    "id": s.id,
-                    "name": s.name,
-                    "agent_type": s.agent_type,
-                    "command": s.command,
-                    "working_dir": s.working_dir,
-                    "created_at": s.created_at,
-                    "claude_session_id": s.claude_session_id,
-                    "sort_order": s.sort_order,
-                    "folder_id": s.folder_id,
-                    "ai_title": s.ai_title,
-                    "running": is_running
-                })
+                phone_session_with_status(s, is_running)
             }).collect();
 
             Json(sessions_with_status).into_response()
@@ -5082,20 +5087,8 @@ async fn api_list_sessions(_headers: axum::http::HeaderMap) -> impl IntoResponse
     match load_sessions() {
         Ok(sessions) => {
             // On iOS, sessions are never running locally
-            let sessions_with_status: Vec<serde_json::Value> = sessions.into_iter().map(|s| {
-                serde_json::json!({
-                    "id": s.id,
-                    "name": s.name,
-                    "agent_type": s.agent_type,
-                    "command": s.command,
-                    "working_dir": s.working_dir,
-                    "created_at": s.created_at,
-                    "claude_session_id": s.claude_session_id,
-                    "sort_order": s.sort_order,
-                    "folder_id": s.folder_id,
-                    "ai_title": s.ai_title,
-                    "running": false
-                })
+            let sessions_with_status: Vec<serde_json::Value> = sessions.iter().map(|s| {
+                phone_session_with_status(s, false)
             }).collect();
 
             Json(sessions_with_status).into_response()
@@ -5973,13 +5966,16 @@ async fn api_mcp_result(
 #[cfg(not(target_os = "ios"))]
 async fn ws_handler(
     Path(session_id): Path<String>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws(socket, session_id))
+    let token = token_from_request(&headers, &uri).unwrap_or_default();
+    ws.on_upgrade(move |socket| handle_ws(socket, session_id, token))
 }
 
 #[cfg(not(target_os = "ios"))]
-async fn handle_ws(socket: WebSocket, session_id: String) {
+async fn handle_ws(socket: WebSocket, session_id: String, token: String) {
     use tokio::time::{interval, Duration};
 
     let (mut sender, mut receiver) = socket.split();
@@ -6007,7 +6003,7 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
         let mut status_rx = STATUS_BROADCASTER.subscribe();
 
         // Spawn task to forward JSON output and status updates to WebSocket with keepalive pings
-        let send_task = tokio::spawn(async move {
+        let mut send_task = tokio::spawn(async move {
             let mut ping_interval = interval(Duration::from_secs(30));
             loop {
                 tokio::select! {
@@ -6042,7 +6038,7 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
         });
 
         // Handle incoming messages from WebSocket (user input for JSON process)
-        let recv_task = tokio::spawn(async move {
+        let mut recv_task = tokio::spawn(async move {
             while let Some(Ok(msg)) = receiver.next().await {
                 match msg {
                     Message::Text(text) => {
@@ -6076,9 +6072,12 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
         });
 
         tokio::select! {
-            _ = send_task => {},
-            _ = recv_task => {},
+            _ = &mut send_task => {},
+            _ = &mut recv_task => {},
+            _ = token_removed(token) => {},
         }
+        send_task.abort();
+        recv_task.abort();
     } else {
         // Handle PTY session (existing logic)
         let rx = {
@@ -6095,7 +6094,7 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
         let mut status_rx = STATUS_BROADCASTER.subscribe();
 
         // Spawn task to forward PTY output and status updates to WebSocket with keepalive pings
-        let send_task = tokio::spawn(async move {
+        let mut send_task = tokio::spawn(async move {
             let mut ping_interval = interval(Duration::from_secs(30));
             loop {
                 tokio::select! {
@@ -6128,7 +6127,7 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
         });
 
         // Handle incoming messages from WebSocket (user input)
-        let recv_task = tokio::spawn(async move {
+        let mut recv_task = tokio::spawn(async move {
             while let Some(Ok(msg)) = receiver.next().await {
                 match msg {
                     Message::Text(text) => {
@@ -6163,9 +6162,12 @@ async fn handle_ws(socket: WebSocket, session_id: String) {
 
         // Wait for either task to finish
         tokio::select! {
-            _ = send_task => {},
-            _ = recv_task => {},
+            _ = &mut send_task => {},
+            _ = &mut recv_task => {},
+            _ = token_removed(token) => {},
         }
+        send_task.abort();
+        recv_task.abort();
     }
 
     // Mobile client disconnected - notify desktop to restore its size
@@ -6186,12 +6188,17 @@ async fn ws_handler(
 // Status-only WebSocket for receiving session events (start/stop, create/update/delete)
 // This allows mobile clients to receive updates without being connected to a specific session
 #[cfg(not(target_os = "ios"))]
-async fn ws_status_handler(ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(handle_ws_status)
+async fn ws_status_handler(
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let token = token_from_request(&headers, &uri).unwrap_or_default();
+    ws.on_upgrade(move |socket| handle_ws_status(socket, token))
 }
 
 #[cfg(not(target_os = "ios"))]
-async fn handle_ws_status(socket: WebSocket) {
+async fn handle_ws_status(socket: WebSocket, token: String) {
     use tokio::time::{interval, Duration};
 
     let (mut sender, mut receiver) = socket.split();
@@ -6219,7 +6226,14 @@ async fn handle_ws_status(socket: WebSocket) {
     });
 
     // Handle incoming messages (mainly pongs, but could be used for commands later)
-    while let Some(msg) = receiver.next().await {
+    let removed = token_removed(token);
+    tokio::pin!(removed);
+    loop {
+        let msg = tokio::select! {
+            msg = receiver.next() => msg,
+            _ = &mut removed => break,
+        };
+        let Some(msg) = msg else { break };
         match msg {
             Ok(Message::Close(_)) => break,
             Err(_) => break,
@@ -6243,29 +6257,94 @@ async fn ws_mobile_handler(ws: WebSocketUpgrade) -> impl IntoResponse {
 }
 
 #[cfg(not(target_os = "ios"))]
+fn mobile_auth_error() -> String {
+    serde_json::json!({ "type": "auth_error", "message": "Invalid token" }).to_string()
+}
+
+#[cfg(not(target_os = "ios"))]
+fn mobile_session_list() -> String {
+    let mut running: std::collections::HashSet<String> = JSON_BROADCASTERS.lock().keys().cloned().collect();
+    running.extend(PTY_SESSIONS.lock().keys().cloned());
+    let sessions: Vec<_> = load_sessions().unwrap_or_default().iter()
+        .map(|s| phone_session_with_status(s, running.contains(&s.id)))
+        .collect();
+    let folders: Vec<_> = load_folders().unwrap_or_default().into_iter().map(|f| {
+        serde_json::json!({
+            "id": f.id,
+            "name": f.name,
+            "sort_order": f.sort_order,
+            "collapsed": f.collapsed,
+        })
+    }).collect();
+    let settings = load_app_settings().unwrap_or_default();
+    serde_json::json!({
+        "type": "session_list",
+        "sessions": sessions,
+        "folders": folders,
+        "settings": {
+            "show_active_sessions_group": settings.show_active_sessions_group
+        }
+    }).to_string()
+}
+
+/// The first message must be `auth` with a paired device's token.
+#[cfg(not(target_os = "ios"))]
+async fn mobile_sign_in(receiver: &mut futures::stream::SplitStream<WebSocket>) -> Option<String> {
+    while let Some(Ok(msg)) = receiver.next().await {
+        match msg {
+            Message::Text(text) => {
+                let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+                let token = json.get("token")?.as_str()?;
+                return (json.get("type")?.as_str()? == "auth" && is_valid_token(token))
+                    .then(|| token.to_string());
+            }
+            Message::Ping(_) | Message::Pong(_) => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "ios"))]
 async fn handle_ws_mobile(socket: WebSocket) {
-    use tokio::time::{interval, Duration};
+    use tokio::time::{interval, timeout, Duration};
 
     let (mut sender, mut receiver) = socket.split();
+
+    // Nothing is sent, and the client isn't registered, until it has signed in
+    let Ok(waiting) = MOBILE_WAITING.clone().try_acquire_owned() else {
+        let _ = timeout(Duration::from_secs(1), sender.send(Message::Close(None))).await;
+        return;
+    };
+    let token = match timeout(MOBILE_AUTH_TIMEOUT, mobile_sign_in(&mut receiver)).await {
+        Ok(Some(token)) => token,
+        failed => {
+            // Only a refused token is an auth_error: phones sign out on it, and
+            // one that was merely slow should reconnect instead
+            let _ = timeout(Duration::from_secs(1), async {
+                if failed.is_ok() {
+                    let _ = sender.send(Message::Text(mobile_auth_error())).await;
+                }
+                let _ = sender.send(Message::Close(None)).await;
+            }).await;
+            return;
+        }
+    };
+    drop(waiting);
+
     let client_id = generate_token();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-
-    // We'll authenticate on first message, so track auth state
-    let mut authenticated = false;
-
-    // Register client (not yet authenticated)
-    {
-        let mut clients = MOBILE_CLIENTS.lock();
-        clients.insert(client_id.clone(), MobileClient {
-            sender: tx.clone(),
-            subscribed_sessions: std::collections::HashSet::new(),
-        });
-    }
-
+    let _ = tx.send(serde_json::json!({ "type": "auth_success" }).to_string());
+    // Registered before the list is read, so no change falls between the two
+    MOBILE_CLIENTS.lock().insert(client_id.clone(), MobileClient {
+        sender: tx.clone(),
+        subscribed_sessions: std::collections::HashSet::new(),
+    });
+    let _ = tx.send(mobile_session_list());
     let client_id_for_cleanup = client_id.clone();
 
     // Spawn task to forward messages from channel to WebSocket
-    let send_task = tokio::spawn(async move {
+    let mut send_task = tokio::spawn(async move {
         let mut ping_interval = interval(Duration::from_secs(30));
         loop {
             tokio::select! {
@@ -6276,7 +6355,10 @@ async fn handle_ws_mobile(socket: WebSocket) {
                                 break;
                             }
                         }
-                        None => break,
+                        None => {
+                            let _ = sender.send(Message::Close(None)).await;
+                            break;
+                        }
                     }
                 }
                 _ = ping_interval.tick() => {
@@ -6289,7 +6371,17 @@ async fn handle_ws_mobile(socket: WebSocket) {
     });
 
     // Handle incoming messages
-    while let Some(msg) = receiver.next().await {
+    let removed = token_removed(token);
+    tokio::pin!(removed);
+    loop {
+        let msg = tokio::select! {
+            msg = receiver.next() => msg,
+            _ = &mut removed => {
+                let _ = tx.send(mobile_auth_error());
+                break;
+            }
+        };
+        let Some(msg) = msg else { break };
         match msg {
             Ok(Message::Text(text)) => {
                 // Parse JSON message
@@ -6304,82 +6396,7 @@ async fn handle_ws_mobile(socket: WebSocket) {
                 let msg_type = json.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
                 match msg_type {
-                    "auth" => {
-                        // Authenticate with token
-                        let token = json.get("token").and_then(|v| v.as_str()).unwrap_or("");
-
-                        // Check if no devices paired (allow access for setup)
-                        let no_devices = {
-                            let devices = PAIRED_DEVICES.lock();
-                            devices.is_empty()
-                        };
-
-                        if no_devices || is_valid_token(token) {
-                            authenticated = true;
-                            let _ = tx.send(serde_json::json!({
-                                "type": "auth_success"
-                            }).to_string());
-
-                            // Send initial session list
-                            let sessions = load_sessions().unwrap_or_default();
-                            let json_running: std::collections::HashSet<String> = {
-                                let broadcasters = JSON_BROADCASTERS.lock();
-                                broadcasters.keys().cloned().collect()
-                            };
-                            let pty_running: std::collections::HashSet<String> = {
-                                let pty_sessions = PTY_SESSIONS.lock();
-                                pty_sessions.keys().cloned().collect()
-                            };
-
-                            let sessions_with_status: Vec<serde_json::Value> = sessions.iter().map(|s| {
-                                let running = json_running.contains(&s.id) || pty_running.contains(&s.id);
-                                serde_json::json!({
-                                    "id": s.id,
-                                    "name": s.name,
-                                    "created_at": s.created_at,
-                                    "agent_type": s.agent_type,
-                                    "working_dir": s.working_dir,
-                                    "folder_id": s.folder_id,
-                                    "ai_title": s.ai_title,
-                                    "running": running,
-                                })
-                            }).collect();
-
-                            let folders_data: Vec<serde_json::Value> = load_folders().unwrap_or_default().into_iter().map(|f| {
-                                serde_json::json!({
-                                    "id": f.id,
-                                    "name": f.name,
-                                    "sort_order": f.sort_order,
-                                    "collapsed": f.collapsed,
-                                })
-                            }).collect();
-
-                            let settings = load_app_settings().unwrap_or_default();
-                            let _ = tx.send(serde_json::json!({
-                                "type": "session_list",
-                                "sessions": sessions_with_status,
-                                "folders": folders_data,
-                                "settings": {
-                                    "show_active_sessions_group": settings.show_active_sessions_group
-                                }
-                            }).to_string());
-                        } else {
-                            let _ = tx.send(serde_json::json!({
-                                "type": "auth_error",
-                                "message": "Invalid token"
-                            }).to_string());
-                        }
-                    }
-
                     "subscribe" => {
-                        if !authenticated {
-                            let _ = tx.send(serde_json::json!({
-                                "type": "error",
-                                "message": "Not authenticated"
-                            }).to_string());
-                            continue;
-                        }
-
                         let session_id = json.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
                         if session_id.is_empty() {
                             let _ = tx.send(serde_json::json!({
@@ -6434,14 +6451,6 @@ async fn handle_ws_mobile(socket: WebSocket) {
                     }
 
                     "send_message" => {
-                        if !authenticated {
-                            let _ = tx.send(serde_json::json!({
-                                "type": "error",
-                                "message": "Not authenticated"
-                            }).to_string());
-                            continue;
-                        }
-
                         let session_id = json.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
                         let content = json.get("content");
 
@@ -6525,9 +6534,6 @@ async fn handle_ws_mobile(socket: WebSocket) {
                     // cancel_async_message, ...). The CLI's control_response reaches
                     // every subscriber; the request_id sent back here pairs them up.
                     "control_request" => {
-                        if !authenticated {
-                            continue;
-                        }
                         let session_id = json.get("sessionId").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let client_ref = json.get("ref").cloned().unwrap_or(serde_json::Value::Null);
                         let request = json.get("request").cloned().unwrap_or(serde_json::Value::Null);
@@ -6549,10 +6555,6 @@ async fn handle_ws_mobile(socket: WebSocket) {
                     }
 
                     "interrupt" => {
-                        if !authenticated {
-                            continue;
-                        }
-
                         let session_id = json.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
                         if !session_id.is_empty() {
                             let _ = interrupt_json_process(session_id.to_string());
@@ -6576,11 +6578,11 @@ async fn handle_ws_mobile(socket: WebSocket) {
         }
     }
 
-    // Cleanup
-    send_task.abort();
-    {
-        let mut clients = MOBILE_CLIENTS.lock();
-        clients.remove(&client_id_for_cleanup);
+    // Cleanup. Dropping both senders lets the task deliver what is queued, then close.
+    MOBILE_CLIENTS.lock().remove(&client_id_for_cleanup);
+    drop(tx);
+    if timeout(Duration::from_secs(2), &mut send_task).await.is_err() {
+        send_task.abort();
     }
 }
 
@@ -7010,6 +7012,8 @@ pub fn run() {
             kill_pty,
             spawn_json_process,
             write_to_process,
+            list_paired_devices,
+            remove_paired_device,
             list_scheduled_jobs,
             create_scheduled_job,
             update_scheduled_job,
@@ -7150,6 +7154,8 @@ pub fn run() {
             clear_session_cache_state,
             set_session_keepalive,
             set_session_later,
+            list_paired_devices,
+            remove_paired_device,
             list_scheduled_jobs,
             create_scheduled_job,
             update_scheduled_job,
@@ -7230,6 +7236,37 @@ mod tests {
 
         conn.execute("DELETE FROM sessions WHERE id = 'a'", []).unwrap();
         assert_eq!(lines(), "");
+    }
+
+    #[test]
+    fn guesses_run_out_per_address_and_overall() {
+        let start = std::time::Instant::now();
+        let mut l = GuessLimiter::default();
+        for _ in 0..GUESSES_PER_ADDRESS {
+            assert!(l.begin("proxy", start).is_ok());
+        }
+        assert!(l.begin("proxy", start).is_err());
+        assert!(l.begin("home", start).is_ok(), "one address can't lock out another");
+        assert!(l.begin("proxy", start + GUESS_WINDOW).is_ok());
+
+        let mut l = GuessLimiter::default();
+        for i in 0..GUESSES_OVERALL {
+            assert!(l.begin(&i.to_string(), start).is_ok());
+        }
+        assert!(l.begin("another", start).is_err());
+        l.succeeded("3");
+        assert!(l.begin("another", start).is_ok());
+    }
+
+    #[test]
+    fn phones_never_get_launch_details() {
+        let session: SessionData = serde_json::from_value(serde_json::json!({
+            "id": "a", "name": "n", "agent_type": "claude-json", "command": "SECRET",
+            "working_dir": "/w", "created_at": "t", "claude_session_id": "SECRET",
+            "sort_order": 0, "env_vars": "SECRET",
+        })).unwrap();
+        let sent = phone_session_with_status(&session, true).to_string();
+        assert!(!sent.contains("SECRET") && sent.contains("\"running\":true"));
     }
 
     fn register(session_id: &str, child_id: u32) {

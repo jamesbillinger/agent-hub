@@ -426,6 +426,11 @@
             <p class="form-hint">Set a PIN to access Agent Hub remotely without being at your computer. Leave empty to require pairing codes only.</p>
           </div>
           <div class="form-group">
+            <label>Paired Devices</label>
+            <div id="settings-paired-devices"></div>
+            <p class="form-hint">Removing a device signs it out straight away.</p>
+          </div>
+          <div class="form-group">
             <label for="settings-webhook-secret">Teams Webhook Secret</label>
             <input type="password" id="settings-webhook-secret" placeholder="Leave empty to disable the webhook" autocomplete="off" />
             <p class="form-hint">Callers of <code>/api/webhook/teams</code> must send this as the <code>X-Webhook-Secret</code> header. That endpoint starts a session with permissions skipped, so it stays closed until a secret is set.</p>
