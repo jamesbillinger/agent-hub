@@ -1,4 +1,4 @@
-import Foundation
+import SwiftUI
 
 /// What the app on the Mac sends; see src-tauri/src/client_api.rs.
 
@@ -95,6 +95,33 @@ struct Queued: Codable, Identifiable {
     var id: String { uuid }
 }
 
+struct Hit: Codable, Identifiable {
+    let session: String
+    let name: String
+    let uuid: String
+    let user: Bool
+    let at: Double
+    /// With <mark> around what matched
+    let text: String
+    var id: String { session + uuid }
+
+    var marked: AttributedString {
+        var out = AttributedString()
+        for (i, part) in text.components(separatedBy: "<mark>").enumerated() {
+            let halves = part.components(separatedBy: "</mark>")
+            if i > 0, halves.count > 1 {
+                var match = AttributedString(halves[0])
+                match.foregroundColor = Theme.yellow
+                match.inlinePresentationIntent = .stronglyEmphasized
+                out += match + AttributedString(halves[1...].joined())
+            } else {
+                out += AttributedString(halves.joined())
+            }
+        }
+        return out
+    }
+}
+
 struct Photo: Codable, Hashable {
     let mediaType: String
     let data: Data
@@ -120,6 +147,10 @@ struct Incoming: Decodable {
     var data: Data?
     var name: String?
     var text: String?
+    var entry: Int?
+    var places: [String]?
+    var hits: [Hit]?
+    var configured: Bool?
 
     /// A message in replies, a flag when a turn ends
     enum ErrorField: Decodable {

@@ -32,12 +32,23 @@ final class Hub {
     private(set) var outbox: [Outgoing] = Hub.loadOutbox() { didSet { Hub.saveOutbox(outbox) } }
     /// A turn ended in a session that isn't open
     var banner: Incoming?
+    /// A session to go to, from a notification, a search result or a new one
+    var wanted: Destination?
+
+    struct Destination: Equatable {
+        let session: String
+        /// The message to show there
+        var message: String?
+    }
 
     @ObservationIgnored private var socket: URLSessionWebSocketTask?
     @ObservationIgnored private var running: Task<Void, Never>?
     @ObservationIgnored private var replies: [Int: CheckedContinuation<Incoming, Error>] = [:]
     @ObservationIgnored private var nextRef = 1
-    @ObservationIgnored private var open: String?
+    /// Sessions on screen, newest last. SwiftUI can show a screen again before
+    /// it reports the first one gone, so the same session can be here twice.
+    @ObservationIgnored private var viewing: [String] = []
+    var onScreen: String? { viewing.last }
     @ObservationIgnored private var sending = false
 
     // MARK: Connecting
@@ -57,7 +68,7 @@ final class Hub {
         transcripts = [:]
         queues = [:]
         outbox = []
-        open = nil
+        viewing = []
     }
 
     func connect() {
@@ -82,12 +93,8 @@ final class Hub {
         running = nil
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
+        link = .connecting
         failReplies()
-    }
-
-    func reconnect() {
-        disconnect()
-        connect()
     }
 
     /// Returns what ended the connection, or nil if this device was signed out.
@@ -160,8 +167,9 @@ final class Hub {
         case "hello":
             link = .connected
             host = m.host ?? ""
-            if let open { post(["type": "open", "session": open]) }
+            if let onScreen { request(onScreen) }
             flushOutbox()
+            if let registration { post(registration) }
         case "sessions":
             sections = m.sections ?? []
             sessions = Dictionary((m.sessions ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -179,7 +187,7 @@ final class Hub {
         case "queue":
             if let id = m.session { queues[id] = m.messages }
         case "turn_ended":
-            if m.session != open { banner = m }
+            if m.session != onScreen { banner = m }
         case "reply":
             guard let ref = m.ref, let c = replies.removeValue(forKey: ref) else { return }
             if case .message(let text) = m.error { c.resume(throwing: Failure(errorDescription: text)) } else { c.resume(returning: m) }
@@ -201,7 +209,7 @@ final class Hub {
     }
 
     @discardableResult
-    func ask(_ type: String, _ session: String, _ more: [String: Any] = [:]) async throws -> Incoming {
+    func ask(_ type: String, _ session: String = "", _ more: [String: Any] = [:]) async throws -> Incoming {
         guard let socket, link == .connected else { throw Failure.offline }
         let ref = nextRef
         nextRef += 1
@@ -219,18 +227,32 @@ final class Hub {
     // MARK: Sessions
 
     func open(_ session: String) {
-        guard open != session else { return }
-        if let open { post(["type": "close", "session": open]) }
-        open = session
+        let before = onScreen
+        viewing.append(session)
+        guard before != session else { return }
+        if let before { post(["type": "close", "session": before]) }
         if banner?.session == session { banner = nil }
         if transcripts[session] == nil { transcripts[session] = Transcript() }
-        post(["type": "open", "session": session])
+        request(session)
     }
 
     func close(_ session: String) {
-        guard open == session else { return }
-        open = nil
+        guard let i = viewing.firstIndex(of: session) else { return }
+        let before = onScreen
+        viewing.remove(at: i)
+        guard before == session, onScreen != session else { return }
         post(["type": "close", "session": session])
+        if let onScreen { request(onScreen) }
+    }
+
+    /// Without a connection this waits for the next "hello".
+    private func request(_ session: String) {
+        guard link == .connected else { return }
+        Task {
+            do { try await ask("open", session) } catch {
+                if link == .connected { transcripts[session]?.fail(error.localizedDescription) }
+            }
+        }
     }
 
     func loadEarlier(_ session: String) async {
@@ -239,6 +261,29 @@ final class Hub {
         // Reopened while waiting: the page no longer joins on
         guard transcripts[session]?.entries.first?.id == first.id else { return }
         transcripts[session]?.prepend(page.entries ?? [], more: page.more ?? false)
+    }
+
+    // MARK: Notifications
+
+    /// Told to the Mac on every connection: the token can change at any time.
+    @ObservationIgnored private var registration: [String: Any]?
+
+    func notify(_ when: String, token: Data?) {
+        if when == "off" {
+            registration = ["type": "push", "when": "off"]
+        } else if let token {
+            let team = (Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String ?? "").trimmingCharacters(in: ["."])
+            #if DEBUG
+            let sandbox = true
+            #else
+            let sandbox = false
+            #endif
+            registration = [
+                "type": "push", "when": when, "token": token.map { String(format: "%02x", $0) }.joined(),
+                "topic": Bundle.main.bundleIdentifier ?? "", "team": team, "sandbox": sandbox,
+            ]
+        }
+        if let registration { post(registration) }
     }
 
     // MARK: Sending

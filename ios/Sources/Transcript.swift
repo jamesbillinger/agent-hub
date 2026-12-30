@@ -5,7 +5,14 @@ struct Transcript {
     private(set) var entries: [Entry] = []
     var more = false
     /// Nothing has arrived yet
-    var loading = true
+    private(set) var loading = true
+    /// Why it couldn't be opened
+    private(set) var problem: String?
+
+    mutating func fail(_ why: String) {
+        problem = why
+        loading = false
+    }
 
     /// The newest page, sent when the session is opened. After a dropped
     /// connection, earlier pages already here are kept if the two join up.
@@ -19,6 +26,7 @@ struct Transcript {
             self.more = more
         }
         loading = false
+        problem = nil
     }
 
     /// Entries that are new, or replace one with the same id.

@@ -48,6 +48,9 @@ reqwest = { version = "0.12", features = ["json"] }
 # Cron expression parsing for scheduled jobs
 cron = "0.12"
 
+# Signs in to Apple for notifications (already in the tree via rustls)
+ring = "0.17"
+
 # GitHub webhook signatures (X-Hub-Signature-256)
 hmac = "0.12"
 sha2 = "0.10"

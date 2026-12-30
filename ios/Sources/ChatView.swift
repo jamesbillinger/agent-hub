@@ -4,6 +4,8 @@ import SwiftUI
 struct ChatView: View {
     @Environment(Hub.self) private var hub
     let id: String
+    /// A message to show from a search
+    @Binding var message: String?
     @State private var jump = 0
     @State private var atEnd = true
     @State private var nearTop = false
@@ -32,6 +34,9 @@ struct ChatView: View {
         }
         .onAppear { hub.open(id) }
         .onDisappear { hub.close(id) }
+        .sheet(isPresented: Binding(get: { message != nil && !transcript.loading }, set: { if !$0 { message = nil } })) {
+            if let message { AroundView(session: id, uuid: message).environment(hub).tint(Theme.blue).preferredColorScheme(.dark) }
+        }
     }
 
     private var messages: some View {
@@ -61,7 +66,7 @@ struct ChatView: View {
             }
         }
         .overlay {
-            if transcript.entries.isEmpty, outgoing.isEmpty { ContentUnavailableView("Nothing Here Yet", systemImage: "bubble.left") }
+            if transcript.entries.isEmpty, outgoing.isEmpty { ContentUnavailableView(transcript.problem ?? "Nothing Here Yet", systemImage: "bubble.left") }
         }
     }
 

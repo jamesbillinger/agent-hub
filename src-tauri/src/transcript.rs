@@ -238,6 +238,13 @@ impl Transcript {
         (&self.entries[start..end], start > 0)
     }
 
+    /// The entry made from message `uuid`, with `margin` on either side.
+    pub fn around(&self, uuid: &str, margin: usize) -> Option<(u64, &[Entry])> {
+        let i = self.entries.iter().rposition(|e| e.uuid.as_deref() == Some(uuid))?;
+        let end = (i + margin + 1).min(self.entries.len());
+        Some((self.entries[i].id, &self.entries[i.saturating_sub(margin)..end]))
+    }
+
     /// History positions entry `id` was made from.
     pub fn range(&self, id: u64) -> Option<std::ops::RangeInclusive<usize>> {
         let e = &self.entries[self.entries.binary_search_by_key(&id, |e| e.id).ok()?];
@@ -403,6 +410,8 @@ mod tests {
         assert_eq!(t.range(act), Some(2..=5));
         let (page, more) = t.page(Some(act), 1);
         assert_eq!((page[0].text.as_str(), more), ("On it", true));
+        let (id, around) = t.around("On it", 1).unwrap();
+        assert_eq!((id, around.len(), t.around("nope", 1).is_none()), (page[0].id, 3, true));
     }
 
     #[test]

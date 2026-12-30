@@ -1,4 +1,5 @@
 import SwiftUI
+import UserNotifications
 
 /// The desktop's colors (src/styles.css).
 enum Theme {
@@ -12,9 +13,52 @@ enum Theme {
     static let yellow = Color(red: 0xc9 / 255, green: 0xa0 / 255, blue: 0x4e / 255)
 }
 
+/// Notifications: iOS hands out the token and the taps through here.
+final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    let hub = Hub()
+    static let setting = "notifications"
+    private var when: String { UserDefaults.standard.string(forKey: Self.setting) ?? "off" }
+
+    func application(_ app: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        if when != "off" { app.registerForRemoteNotifications() }
+        return true
+    }
+
+    /// Returns a problem to show, if any.
+    func choose(_ when: String) async -> String? {
+        if when == "off" {
+            hub.notify("off", token: nil)
+            return nil
+        }
+        guard (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) == true else {
+            return "Notifications are turned off for Agent Hub in the Settings app."
+        }
+        UIApplication.shared.registerForRemoteNotifications()
+        return nil
+    }
+
+    func application(_ app: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken token: Data) {
+        hub.notify(when, token: token)
+    }
+
+    func application(_ app: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        print("push registration failed: \(error.localizedDescription)")
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        guard let session = response.notification.request.content.userInfo["session"] as? String else { return }
+        await MainActor.run { hub.wanted = .init(session: session) }
+    }
+
+    /// While the app is open its own banner says it.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions { [] }
+}
+
 @main
 struct AgentHubApp: App {
-    @State private var hub = Hub()
+    @UIApplicationDelegateAdaptor private var delegate: AppDelegate
+    private var hub: Hub { delegate.hub }
     @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
@@ -23,6 +67,7 @@ struct AgentHubApp: App {
                 if hub.account == nil { PairView() } else { MainView() }
             }
             .environment(hub)
+            .environment(\.chooseNotifications, delegate.choose)
             .tint(Theme.blue)
             .preferredColorScheme(.dark)
         }
@@ -34,6 +79,10 @@ struct AgentHubApp: App {
             }
         }
     }
+}
+
+extension EnvironmentValues {
+    @Entry var chooseNotifications: @MainActor (String) async -> String? = { _ in nil }
 }
 
 struct PairView: View {
@@ -109,6 +158,7 @@ struct PairView: View {
 struct MainView: View {
     @Environment(Hub.self) private var hub
     @SceneStorage("session") private var selected: String?
+    @State private var message: String?
     @Environment(\.horizontalSizeClass) private var width
 
     var body: some View {
@@ -116,13 +166,19 @@ struct MainView: View {
             SessionsView(selected: $selected)
         } detail: {
             if let selected {
-                ChatView(id: selected).id(selected)
+                ChatView(id: selected, message: $message).id(selected)
             } else {
                 ContentUnavailableView("No Session Open", systemImage: "bubble.left.and.text.bubble.right")
             }
         }
         .overlay(alignment: .top) { banner }
         .animation(.snappy, value: hub.banner?.session)
+        .onChange(of: hub.wanted, initial: true) {
+            guard let to = hub.wanted else { return }
+            hub.wanted = nil
+            message = to.message
+            selected = to.session
+        }
     }
 
     @ViewBuilder private var banner: some View {

@@ -14,6 +14,11 @@
 //!   {type:"unqueue",ref,session,uuid}           reply {ref,ok|error,..}
 //!   {type:"steps"|"image",ref,session,entry}    turn_ended {session,name,text,error}
 //!   {type:"rename"|"later",ref,session,..}      signed_out
+//!   {type:"new",ref,name?,directory,folder?}
+//!   {type:"places",ref}
+//!   {type:"search",ref,text}
+//!   {type:"around",ref,session,uuid}
+//!   {type:"push",ref,when,token,topic,team,sandbox}
 //!
 //! `entries` replaces those with the same id and adds the rest, in id order.
 //! What a device is told about a session is listed in `session_card`: never the
@@ -34,7 +39,13 @@ const API: u32 = 1;
 const PAGE: usize = 60;
 const MAX_PAGE: usize = 300;
 
-static CLIENTS: Lazy<Mutex<HashMap<u64, UnboundedSender<String>>>> = Lazy::new(Default::default);
+struct Client {
+    tx: UnboundedSender<String>,
+    /// The paired device it signed in as
+    device: String,
+}
+
+static CLIENTS: Lazy<Mutex<HashMap<u64, Client>>> = Lazy::new(Default::default);
 static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
 
 /// A session someone is looking at.
@@ -48,8 +59,8 @@ static VIEWS: Lazy<Mutex<HashMap<String, View>>> = Lazy::new(Default::default);
 
 fn send_all(message: Value) {
     let text = message.to_string();
-    for tx in CLIENTS.lock().values() {
-        let _ = tx.send(text.clone());
+    for c in CLIENTS.lock().values() {
+        let _ = c.tx.send(text.clone());
     }
 }
 
@@ -57,8 +68,8 @@ fn send_to(viewers: &HashSet<u64>, message: Value) {
     let text = message.to_string();
     let clients = CLIENTS.lock();
     for id in viewers {
-        if let Some(tx) = clients.get(id) {
-            let _ = tx.send(text.clone());
+        if let Some(c) = clients.get(id) {
+            let _ = c.tx.send(text.clone());
         }
     }
 }
@@ -109,12 +120,17 @@ pub fn on_event(name: &str, payload: &Value) {
 
 /// A turn is over: what a notification would say. `answer` is its last text.
 pub fn turn_ended(session_id: &str, answer: &str, error: bool) {
-    if CLIENTS.lock().is_empty() {
+    let connected: Vec<String> = CLIENTS.lock().values().map(|c| c.device.clone()).collect();
+    if connected.is_empty() && !push::configured() {
         return;
     }
-    let name = load_sessions().ok().and_then(|l| l.into_iter().find(|s| s.id == session_id)).map(|s| s.name);
+    let Some(session) = load_sessions().ok().and_then(|l| l.into_iter().find(|s| s.id == session_id)) else { return };
     let text: String = answer.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
-    send_all(json!({ "type": "turn_ended", "session": session_id, "name": name, "text": text, "error": error }));
+    // PR reviews run on their own, and with messages waiting it isn't over
+    if !is_pr_review(&session) && kept::queued(session_id).is_empty() {
+        push::turn_ended(&session, &text, error, connected);
+    }
+    send_all(json!({ "type": "turn_ended", "session": session_id, "name": session.name, "text": text, "error": error }));
 }
 
 fn status(session_id: &str) -> Value {
@@ -275,7 +291,10 @@ fn close(client: u64, session_id: &str) {
 fn handle(client: u64, tx: &UnboundedSender<String>, m: &Value) -> Result<Value, String> {
     let text = |key: &str| m[key].as_str().filter(|s| !s.is_empty()).ok_or(format!("{} is missing", key));
     let limit = (m["limit"].as_u64().unwrap_or(PAGE as u64) as usize).clamp(1, MAX_PAGE);
-    let session = text("session")?;
+    let session = match m["type"].as_str() {
+        Some("new" | "places" | "search" | "push") => "",
+        _ => text("session")?,
+    };
     match m["type"].as_str().unwrap_or_default() {
         "open" => open(client, tx, session, limit)?,
         "close" => close(client, session),
@@ -316,6 +335,20 @@ fn handle(client: u64, tx: &UnboundedSender<String>, m: &Value) -> Result<Value,
             set_session_later(session.to_string(), later)?;
             publish("hub-session-later", json!({ "id": session, "later": m["later"], "from": "client" }));
         }
+        "new" => return new_session(m),
+        "places" => return Ok(json!({ "places": places(&load_sessions()?) })),
+        "search" => return search(text("text")?),
+        "around" => {
+            let views = VIEWS.lock();
+            let view = views.get(session).ok_or("That session isn't open")?;
+            let (entry, entries) = view.transcript.around(text("uuid")?, 12).ok_or("That message isn't in the history kept here")?;
+            return Ok(json!({ "entry": entry, "entries": entries }));
+        }
+        "push" => {
+            let device = CLIENTS.lock().get(&client).map(|c| c.device.clone()).ok_or("Not signed in")?;
+            push::register(&device, m)?;
+            return Ok(json!({ "configured": push::configured() }));
+        }
         other => return Err(format!("Unknown request: {}", other)),
     }
     Ok(json!({}))
@@ -326,6 +359,52 @@ fn entry_range(session_id: &str, m: &Value) -> Result<std::ops::RangeInclusive<u
     let views = VIEWS.lock();
     let view = views.get(session_id).ok_or("That session isn't open")?;
     view.transcript.range(entry).ok_or("No such entry".to_string())
+}
+
+/// Folders to start a session in: those in use, most recent first.
+fn places(sessions: &[SessionData]) -> Vec<String> {
+    let mut recent: Vec<&SessionData> = sessions.iter().filter(|s| !is_pr_review(s)).collect();
+    recent.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    let mut seen = HashSet::new();
+    recent.iter().map(|s| s.working_dir.trim_end_matches('/').to_string()).filter(|d| !d.is_empty() && seen.insert(d.clone())).take(40).collect()
+}
+
+fn new_session(m: &Value) -> Result<Value, String> {
+    let directory = m["directory"].as_str().map(str::trim).filter(|d| !d.is_empty()).ok_or("directory is missing")?;
+    if !std::path::Path::new(shellexpand::tilde(directory).as_ref()).is_dir() {
+        return Err(format!("There is no folder {} on the Mac", directory));
+    }
+    let name = m["name"].as_str().map(str::trim).filter(|n| !n.is_empty());
+    let name = name.unwrap_or_else(|| directory.trim_end_matches('/').rsplit('/').next().unwrap_or("Chat"));
+    let id = uuid::Uuid::new_v4().to_string();
+    let first = load_sessions()?.iter().map(|s| s.sort_order).min().unwrap_or(0);
+    let session: SessionData = serde_json::from_value(json!({
+        "id": id, "name": name, "agent_type": "claude-json", "command": default_model_claude_command(),
+        "working_dir": directory, "created_at": chrono::Utc::now().to_rfc3339(), "claude_session_id": null,
+        "sort_order": first - 1, "folder_id": m["folder"],
+    }))
+    .map_err(|e| e.to_string())?;
+    save_session(session)?;
+    // Asked for by the person holding the phone: no need to notify them here
+    publish("remote-session-created", json!({
+        "session": { "id": id, "name": name, "agent_type": "claude-json", "working_dir": directory }, "quiet": true,
+    }));
+    Ok(json!({ "session": id }))
+}
+
+/// Messages containing the words, in sessions that still exist.
+fn search(words: &str) -> Result<Value, String> {
+    let known: HashMap<String, String> =
+        load_sessions()?.into_iter().filter(|s| s.agent_type == "claude-json").map(|s| (s.id, s.name)).collect();
+    let filters = search::SearchFilters { session_id: None, role: None, from_ts: None, to_ts: None, limit: Some(100), offset: None };
+    let hits: Vec<Value> = search::search_messages(words, filters)?
+        .into_iter()
+        .filter_map(|h| {
+            let name = known.get(&h.session_id)?;
+            Some(json!({ "session": h.session_id, "name": name, "uuid": h.uuid, "user": h.role == "user", "at": h.ts, "text": h.snippet }))
+        })
+        .collect();
+    Ok(json!({ "hits": hits }))
 }
 
 /// Start a chat session's process unless it's running.
@@ -428,7 +507,7 @@ async fn serve(socket: WebSocket) {
     let id = NEXT_CLIENT.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let _ = tx.send(json!({ "type": "hello", "api": API, "version": env!("CARGO_PKG_VERSION"), "host": host_name() }).to_string());
-    CLIENTS.lock().insert(id, tx.clone());
+    CLIENTS.lock().insert(id, Client { tx: tx.clone(), device: token.clone() });
     let list = tokio::task::spawn_blocking(session_list).await;
     let _ = tx.send(list.unwrap_or_default().to_string());
 
@@ -546,6 +625,12 @@ mod tests {
                 ("PR reviews".to_string(), true, json!(["pr"])),
             ]
         );
+    }
+
+    #[test]
+    fn places_are_the_folders_in_use() {
+        let sessions = [session("a", "/w/", None, None), session("b", "/x/.pr-reviews/r-1", None, None), session("c", "/w", None, None), session("d", "/v", None, None)];
+        assert_eq!(places(&sessions), ["/w", "/v"]);
     }
 
     #[test]

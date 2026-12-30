@@ -29,9 +29,14 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        # The team, which the Mac needs to sign in to Apple for notifications
+        AppIdentifierPrefix: $(AppIdentifierPrefix)
         NSLocalNetworkUsageDescription: Connects to Agent Hub on your Mac.
         # Plain http is allowed only to the local network; anywhere else is https
         NSAppTransportSecurity: { NSAllowsLocalNetworking: true }
+    entitlements:
+      path: AgentHub.entitlements
+      properties: { aps-environment: development }
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.jamesbillinger.agent-hub.ios

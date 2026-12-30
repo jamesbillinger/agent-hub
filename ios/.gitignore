@@ -2,3 +2,4 @@ AgentHub.xcodeproj/
 Info.plist
 local.xcconfig
 build/
+AgentHub.entitlements

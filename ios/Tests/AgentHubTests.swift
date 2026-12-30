@@ -35,6 +35,19 @@ final class AgentHubTests: XCTestCase {
         XCTAssertTrue(t.more)
     }
 
+    @MainActor func testAScreenShownTwiceStaysOpen() {
+        let hub = Hub()
+        hub.open("a")
+        hub.open("a")
+        hub.close("a")
+        XCTAssertEqual(hub.onScreen, "a")
+        hub.open("b")
+        hub.close("a")
+        XCTAssertEqual(hub.onScreen, "b")
+        hub.close("b")
+        XCTAssertNil(hub.onScreen)
+    }
+
     func testUnknownKindsAndFieldsStillDecode() throws {
         let e = try entries(#"[{"id":1,"kind":"hologram","text":"hi","sparkle":3},{"id":3,"kind":"activity","activity":{"open":true,"calls":2,"errors":1,"files":1,"subagents":0,"tools":{"Bash":2},"latest":"Bash: ls"}}]"#)
         XCTAssertEqual(e[0].kind, .notice)

@@ -9,6 +9,9 @@ struct SessionsView: View {
     @State private var renaming: Session?
     @State private var name = ""
     @State private var problem: String?
+    @State private var creating = false
+    @AppStorage(AppDelegate.setting) private var notifications = "off"
+    @Environment(\.chooseNotifications) private var choose
 
     var body: some View {
         List(selection: $selected) {
@@ -26,16 +29,24 @@ struct SessionsView: View {
                 }
             } else {
                 ForEach(found) { row($0) }
+                MessageHits(search: search)
             }
         }
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
         .background(Theme.background)
-        .searchable(text: $search, prompt: "Find a session")
+        .searchable(text: $search, prompt: "Sessions and messages")
         .navigationTitle(hub.host.isEmpty ? "Agent Hub" : hub.host)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            Button("New Session", systemImage: "square.and.pencil") { creating = true }.disabled(hub.link != .connected)
             Menu {
+                Picker("Notifications", systemImage: "bell", selection: $notifications) {
+                    Text("Off").tag("off")
+                    Text("When Away From My Mac").tag("away")
+                    Text("Always").tag("always")
+                }
+                .pickerStyle(.menu)
                 Button("Sign Out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { selected = nil; hub.signOut() }
             } label: { Image(systemName: "ellipsis.circle") }
         }
@@ -43,7 +54,15 @@ struct SessionsView: View {
             if hub.sessions.isEmpty {
                 if hub.link == .connected { ContentUnavailableView("No Sessions", systemImage: "tray") }
                 else if hub.link == .connecting { ProgressView() }
-            } else if !search.isEmpty, found.isEmpty { ContentUnavailableView.search(text: search) }
+            } 
+        }
+        .sheet(isPresented: $creating) { NewSessionView().environment(hub).tint(Theme.blue).preferredColorScheme(.dark) }
+        .onChange(of: notifications) {
+            Task {
+                guard let why = await choose(notifications) else { return }
+                problem = why
+                notifications = "off"
+            }
         }
         .alert("Rename", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $name)
@@ -80,9 +99,9 @@ struct SessionsView: View {
                 Text(section.title)
                 Spacer()
                 if folded, section.sessions.contains(where: { hub.sessions[$0]?.busy == true }) { Dot(color: Theme.blue, pulsing: true) }
-                Text("\(section.sessions.count)").foregroundStyle(.tertiary)
+                Text("\(section.sessions.count)").foregroundStyle(Color(white: 0.42))
             }
-            .font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).contentShape(.rect)
+            .font(.subheadline.weight(.semibold)).foregroundStyle(Color(white: 0.62)).contentShape(.rect)
         }
         .buttonStyle(.plain).textCase(nil)
     }

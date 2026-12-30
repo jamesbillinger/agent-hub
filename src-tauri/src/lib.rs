@@ -49,6 +49,8 @@ mod mcp;
 mod client_api;
 #[cfg(not(target_os = "ios"))]
 mod transcript;
+#[cfg(not(target_os = "ios"))]
+mod push;
 
 // Changing, closing and recovering sessions
 #[cfg(not(target_os = "ios"))]
@@ -1370,6 +1372,8 @@ fn run_db_migrations() {
         )",
         [],
     ).expect("Failed to create paired_devices table");
+    #[cfg(not(target_os = "ios"))]
+    push::migrate(&conn);
 
     // Create recently_closed table for undo close functionality
     conn.execute(
