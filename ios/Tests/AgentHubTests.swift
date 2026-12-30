@@ -65,6 +65,15 @@ final class AgentHubTests: XCTestCase {
         XCTAssertEqual(Account.load().map(\.token), ["2", "3"])
     }
 
+    @MainActor func testSigningDecidesThePushService() {
+        func profile(_ kind: String) -> Data {
+            Data([0x30, 0x82, 0xff]) + Data("<plist version=\"1.0\"><dict><key>Entitlements</key><dict><key>aps-environment</key><string>\(kind)</string></dict></dict></plist>".utf8) + Data([0xa0, 0xff])
+        }
+        XCTAssertTrue(Hub.isDevelopment(profile: profile("development")))
+        XCTAssertFalse(Hub.isDevelopment(profile: profile("production")))
+        XCTAssertFalse(Hub.isDevelopment(profile: Data()))
+    }
+
     func testTheSingleMacFromBeforeIsKept() throws {
         let old = Data(#"{"server":"https:\/\/one.example.com","token":"t"}"#.utf8)
         XCTAssertEqual(Account.single(old)?.token, "t")

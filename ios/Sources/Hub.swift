@@ -296,16 +296,31 @@ final class Hub {
             registration = ["type": "push", "when": "off"]
         } else if let token {
             let team = (Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String ?? "").trimmingCharacters(in: ["."])
-            #if DEBUG
-            let sandbox = true
-            #else
-            let sandbox = false
-            #endif
             registration = [
                 "type": "push", "when": when, "token": token.map { String(format: "%02x", $0) }.joined(),
-                "topic": Bundle.main.bundleIdentifier ?? "", "team": team, "sandbox": sandbox,
+                "topic": Bundle.main.bundleIdentifier ?? "", "team": team, "sandbox": usesTestService,
             ]
         }
+    }
+
+    /// Which of Apple's services the token is for depends on how the app was
+    /// signed, not on how it was built. The App Store takes the profile out.
+    static let usesTestService: Bool = {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        guard let file = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+              let data = try? Data(contentsOf: file) else { return false }
+        return isDevelopment(profile: data)
+        #endif
+    }()
+
+    static func isDevelopment(profile: Data) -> Bool {
+        // A property list inside a signature
+        guard let start = profile.range(of: Data("<plist".utf8)), let end = profile.range(of: Data("</plist>".utf8)),
+              let list = try? PropertyListSerialization.propertyList(from: profile[start.lowerBound..<end.upperBound], format: nil) as? [String: Any]
+        else { return false }
+        return (list["Entitlements"] as? [String: Any])?["aps-environment"] as? String == "development"
     }
 
     func sendRegistration() {
