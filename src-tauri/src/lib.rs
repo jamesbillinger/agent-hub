@@ -44,6 +44,10 @@ use tower_http::services::ServeDir;
 #[cfg(not(target_os = "ios"))]
 mod mcp;
 
+// Changing, closing and recovering sessions
+#[cfg(not(target_os = "ios"))]
+mod lifecycle;
+
 // How the backend tells the windows something happened
 mod events;
 
@@ -1960,15 +1964,18 @@ fn save_session(session: SessionData) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn update_session_orders(session_orders: Vec<(String, i32)>) -> Result<(), String> {
-    let conn = DB_CONNECTION.lock();
-    for (session_id, sort_order) in session_orders {
-        conn.execute(
-            "UPDATE sessions SET sort_order = ?1 WHERE id = ?2",
-            params![sort_order, session_id],
-        )
-        .map_err(|e| e.to_string())?;
+fn update_session_orders(session_orders: Vec<(String, i32)>, from: Option<String>) -> Result<(), String> {
+    {
+        let conn = DB_CONNECTION.lock();
+        for (session_id, sort_order) in &session_orders {
+            conn.execute(
+                "UPDATE sessions SET sort_order = ?1 WHERE id = ?2",
+                params![sort_order, session_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
+    publish("sessions-reordered", serde_json::json!({ "orders": session_orders, "from": from }));
     Ok(())
 }
 
@@ -2231,17 +2238,6 @@ fn update_folder_orders(folder_orders: Vec<(String, i32)>) -> Result<(), String>
 }
 
 #[tauri::command]
-fn update_session_folder(session_id: String, folder_id: Option<String>) -> Result<(), String> {
-    let conn = DB_CONNECTION.lock();
-    conn.execute(
-        "UPDATE sessions SET folder_id = ?1 WHERE id = ?2",
-        params![folder_id, session_id],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[tauri::command]
 fn toggle_folder_collapsed(folder_id: String, collapsed: bool) -> Result<(), String> {
     let conn = DB_CONNECTION.lock();
     conn.execute(
@@ -2263,7 +2259,6 @@ struct RecentlyClosedData {
     closed_at: String,
 }
 
-#[tauri::command]
 fn save_recently_closed(session: RecentlyClosedData) -> Result<(), String> {
     let conn = DB_CONNECTION.lock();
 
@@ -3163,6 +3158,14 @@ fn spawn_json_process(
         return Ok(());
     };
 
+    lifecycle::launching(&session_id, lifecycle::Launch {
+        command: command.clone(),
+        working_dir: working_dir.clone(),
+        claude_session_id: claude_session_id.clone(),
+        resume: resume_session.unwrap_or(false),
+        env_vars: env_vars.clone(),
+    });
+
     // Build the command with resume flag if needed
     let mut cmd_str = command;
     if let Some(ref claude_id) = claude_session_id {
@@ -3325,7 +3328,7 @@ fn spawn_json_process(
 
             // Spawn tasks to handle stdout, and stderr (usually non-JSON debug output)
             let (sid_out, tx_out) = (session_id.clone(), broadcast_tx.clone());
-            tokio::spawn(async move {
+            let out = tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
                     let now = chrono::Utc::now().timestamp_millis();
@@ -3333,7 +3336,7 @@ fn spawn_json_process(
                 }
             });
             let (sid_err, tx_err) = (session_id.clone(), broadcast_tx.clone());
-            tokio::spawn(async move {
+            let err = tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
                     let now = chrono::Utc::now().timestamp_millis();
@@ -3343,6 +3346,8 @@ fn spawn_json_process(
 
             // Wait for process to exit
             let ended = child.wait().await.map(|s| s.code()).map_err(|e| e.to_string());
+            // Its last lines first; something it left running can hold them open
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async { tokio::join!(out, err) }).await;
             finish_json_process(&session_id, child_id, ended);
         });
     });
@@ -3424,7 +3429,9 @@ fn handle_json_line(
 
     // Parse JSON and emit structured message, which offloads parsing from the
     // frontend. On stderr some errors come as JSON too.
-    let Some(mut parsed) = parse_claude_json(&line) else {
+    let parsed = parse_claude_json(&line);
+    lifecycle::heard(session_id, &line, parsed.as_ref());
+    let Some(mut parsed) = parsed else {
         // Raw line, for debugging
         if !is_stderr {
             eprintln!("Failed to parse Claude JSON: {}", &line);
@@ -3512,10 +3519,19 @@ fn forget_session_messages(session_id: &str) {
 #[cfg(not(target_os = "ios"))]
 fn finish_json_process(session_id: &str, child_id: u32, ended: Result<Option<i32>, String>) {
     match ended {
-        Ok(code) => publish("json-process-exit", serde_json::json!({
-            "session_id": session_id,
-            "exit_code": code
-        })),
+        Ok(code) => {
+            // Stopping one on purpose, or replacing it, gives up its slot first
+            let on_purpose = JSON_PROCESSES.lock().get(session_id).map(|p| p.child_id) != Some(child_id);
+            let retrying = !on_purpose && lifecycle::ended(session_id, code);
+            publish("json-process-exit", serde_json::json!({
+                "session_id": session_id,
+                "exit_code": code,
+                "retrying": retrying,
+                "on_purpose": on_purpose,
+                // With a replacement, it already is again
+                "running": on_purpose && json_process_alive(session_id)
+            }));
+        }
         Err(e) => publish("json-process-error", serde_json::json!({
             "session_id": session_id,
             "error": format!("Process error: {}", e)
@@ -3560,6 +3576,7 @@ fn write_to_process(session_id: String, data: String) -> Result<(), String> {
     if let Some(process) = processes.get(&session_id) {
         process.stdin.try_send(data.clone())
             .map_err(|e| format!("Failed to send to stdin: {}", e))?;
+        lifecycle::wrote(&session_id, &data);
         if process.kept {
             kept::track_queued(&session_id, &data);
         }
@@ -7051,6 +7068,8 @@ pub fn run() {
             interrupt_json_process,
             list_running_sessions,
             kept::json_session_state,
+            lifecycle::update_session,
+            lifecycle::close_session,
             kept::restart_app,
             send_control_request,
             kill_json_process,
@@ -7067,7 +7086,6 @@ pub fn run() {
             load_claude_session_history,
             scan_task_notifications,
             update_session_orders,
-            save_recently_closed,
             get_recently_closed,
             delete_recently_closed,
             update_history_menu,
@@ -7094,7 +7112,6 @@ pub fn run() {
             save_folder,
             delete_folder,
             update_folder_orders,
-            update_session_folder,
             toggle_folder_collapsed,
             rebuild_search_index,
             get_search_index_stats,
@@ -7206,7 +7223,6 @@ pub fn run() {
             load_claude_session_history,
             scan_task_notifications,
             update_session_orders,
-            save_recently_closed,
             get_recently_closed,
             delete_recently_closed,
             update_history_menu,
@@ -7232,7 +7248,6 @@ pub fn run() {
             save_folder,
             delete_folder,
             update_folder_orders,
-            update_session_folder,
             toggle_folder_collapsed,
             rebuild_search_index,
             get_search_index_stats,

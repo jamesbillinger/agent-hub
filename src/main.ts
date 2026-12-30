@@ -957,7 +957,8 @@ const errorDetectionBuffer: Map<string, string> = new Map();
  */
 function detectClaudeSessionError(sessionId: string, data: string): void {
   const session = sessions.get(sessionId);
-  if (!session || (session.agentType !== "claude" && session.agentType !== "claude-json")) return;
+  // Chat sessions are looked after by the backend (lifecycle.rs)
+  if (!session || session.agentType !== "claude") return;
 
   // Accumulate output for error detection (keep last 500 chars)
   const currentBuffer = errorDetectionBuffer.get(sessionId) || "";
@@ -968,19 +969,11 @@ function detectClaudeSessionError(sessionId: string, data: string): void {
   if (!sessionErrorsDetected.has(sessionId)) {
     if (newBuffer.includes("No conversation found with session ID:")) {
       sessionErrorsDetected.add(sessionId);
-      if (session.agentType === "claude") {
-        session.terminal?.write("\r\n\x1b[33m[Session not found - starting fresh...]\x1b[0m\r\n");
-      } else {
-        addChatMessage(sessionId, { type: "system", result: "Session not found in current config — starting fresh..." });
-      }
+      session.terminal?.write("\r\n\x1b[33m[Session not found - starting fresh...]\x1b[0m\r\n");
       autoRecoverClaudeSession(sessionId);
     } else if (newBuffer.includes("Not logged in")) {
       sessionErrorsDetected.add(sessionId);
-      if (session.agentType === "claude") {
-        session.terminal?.write("\r\n\x1b[33m[Auth error with current config - starting fresh...]\x1b[0m\r\n");
-      } else {
-        addChatMessage(sessionId, { type: "system", result: "Auth error with current config — starting fresh..." });
-      }
+      session.terminal?.write("\r\n\x1b[33m[Auth error with current config - starting fresh...]\x1b[0m\r\n");
       autoRecoverClaudeSession(sessionId);
     }
   }
@@ -991,7 +984,7 @@ function detectClaudeSessionError(sessionId: string, data: string): void {
  */
 async function autoRecoverClaudeSession(sessionId: string): Promise<void> {
   const session = sessions.get(sessionId);
-  if (!session || (session.agentType !== "claude" && session.agentType !== "claude-json")) return;
+  if (!session || session.agentType !== "claude") return;
 
   // Generate new Claude session ID
   session.claudeSessionId = crypto.randomUUID();
@@ -1004,14 +997,10 @@ async function autoRecoverClaudeSession(sessionId: string): Promise<void> {
   // Save to database
   await saveSessionToDb(session);
 
-  // Kill the process if still running (for JSON sessions, stderr error may arrive before exit)
+  // Kill the process if still running
   if (session.isRunning) {
     try {
-      if (session.agentType === "claude-json") {
-        await killJsonProcessIntentionally(sessionId);
-      } else {
-        await invoke("kill_pty", { sessionId });
-      }
+      await invoke("kill_pty", { sessionId });
     } catch {
       // May already be dead
     }
@@ -1020,9 +1009,7 @@ async function autoRecoverClaudeSession(sessionId: string): Promise<void> {
   // Wait a moment for the failed process to exit, then restart
   setTimeout(async () => {
     if (!session.isRunning) {
-      if (session.agentType === "claude") {
-        session.terminal?.write("\x1b[32m[Restarting with new session...]\x1b[0m\r\n\r\n");
-      }
+      session.terminal?.write("\x1b[32m[Restarting with new session...]\x1b[0m\r\n\r\n");
       await startSessionProcess(session);
     }
   }, 500);
@@ -1041,7 +1028,7 @@ async function resetClaudeSessionId(sessionId: string): Promise<void> {
 
   // Kill the current process if running
   if (session.isRunning) {
-    await killJsonProcessIntentionally(sessionId);
+    await stopJsonProcess(sessionId);
     session.isRunning = false;
   }
 
@@ -1554,16 +1541,37 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  // Session renamed/edited in another window
-  await listen<{ id: string; name: string; from: string }>("hub-session-saved", async (event) => {
-    const { id, name, from } = event.payload;
-    if (from === windowLabel) return;
-    const session = sessions.get(id);
-    if (session && session.name !== name) {
-      session.name = name;
-      renderSessionList();
+  // Session changed by another window or by the backend
+  await listen<{ session_id: string; changes: Partial<SessionData>; from?: string }>("session-updated", async (event) => {
+    const { session_id, changes, from } = event.payload;
+    const session = sessions.get(session_id);
+    if (!session || from === windowLabel) return;
+    if (changes.name !== undefined) session.name = changes.name;
+    if (changes.agent_type !== undefined) session.agentType = changes.agent_type as Session["agentType"];
+    if (changes.command !== undefined) session.command = changes.command;
+    if (changes.working_dir !== undefined) session.workingDir = changes.working_dir;
+    if (changes.sort_order !== undefined) session.sortOrder = changes.sort_order;
+    if (changes.folder_id !== undefined) session.folderId = changes.folder_id || undefined;
+    if (changes.env_vars !== undefined) session.envVars = changes.env_vars || undefined;
+    if (changes.claude_session_id !== undefined) {
+      session.claudeSessionId = changes.claude_session_id || undefined;
+      session.hasBeenStarted = !!changes.claude_session_id;
     }
-    if (isPopout && id === popoutSessionId) await refreshPopoutTitle();
+    storedSessions.set(session_id, sessionRecord(session));
+    renderSessionList();
+    if (changes.name !== undefined) refreshSessionTitles();
+    if (isPopout && session_id === popoutSessionId) await refreshPopoutTitle();
+  });
+
+  await listen<{ orders: [string, number][]; from?: string }>("sessions-reordered", (event) => {
+    if (event.payload.from === windowLabel) return;
+    for (const [id, order] of event.payload.orders) {
+      const session = sessions.get(id);
+      if (!session) continue;
+      session.sortOrder = order;
+      noteStored(id, { sort_order: order });
+    }
+    renderSessionList();
   });
 
   // Set aside or brought back in another window
@@ -1573,9 +1581,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (later && isPopout && id === popoutSessionId) await getCurrentWindow().close();
   });
 
-  // Session closed in the main window: a pop-out showing it has nothing left to show
-  await listen<{ id: string }>("hub-session-closed", async (event) => {
-    if (isPopout && event.payload.id === popoutSessionId) await getCurrentWindow().close();
+  // Session closed, from any window or by the backend (its PR was merged)
+  await listen<{ session_id: string }>("session-closed", async (event) => {
+    const id = event.payload.session_id;
+    removeClosedSession(id);
+    if (isPopout && id === popoutSessionId) await getCurrentWindow().close();
+    else if (!isPopout) await loadRecentlyClosed();
   });
 
   // The user closed a pop-out window (Rust forwards this to main only)
@@ -1846,9 +1857,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   await listen<{ session_id: string; data: string }>("json-process-output", (event) => {
     const { session_id, data } = event.payload;
 
-    // Detect Claude session errors (auth failures, session not found) in raw output
-    detectClaudeSessionError(session_id, data);
-
     // Add to buffer
     if (!outputBuffer.has(session_id)) {
       outputBuffer.set(session_id, []);
@@ -1878,38 +1886,31 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
       renderSessionList();
       updateStartBanner();
-
-      // Re-send pending message from a failed resume retry
-      const pendingMsg = pendingRetryMessages.get(event.payload.session_id);
-      if (pendingMsg && chatSession) {
-        pendingRetryMessages.delete(event.payload.session_id);
-        chatSession.statusEl.textContent = "Thinking...";
-        chatSession.statusEl.className = "chat-status";
-        const jsonMessage = JSON.stringify({
-          type: "user",
-          message: { role: "user", content: pendingMsg }
-        }) + "\n";
-        try {
-          await invoke("write_to_process", { sessionId: event.payload.session_id, data: jsonMessage });
-        } catch (err) {
-          console.error("Failed to re-send message after retry:", err);
-        }
-      }
     }
   });
 
-  await listen<{ session_id: string; exit_code?: number }>("json-process-exit", async (event) => {
+  await listen<{ session_id: string; exit_code?: number; retrying?: boolean; on_purpose?: boolean; running?: boolean }>("json-process-exit", async (event) => {
+    // It couldn't start and the backend is trying again, with whatever was
+    // sent to it. The transcript says so; "started" follows.
+    if (event.payload.retrying) {
+      const session = sessions.get(event.payload.session_id);
+      if (session) session.isRunning = false;
+      startingJsonSessions.delete(event.payload.session_id);
+      return;
+    }
     // Whatever was still queued died with the process
     returnQueuedToInput(event.payload.session_id);
-    // Expected kill (model switch, reset, suspend, close): the initiator owns
-    // state and any restart. Bail out so this stale exit event can't mark a
-    // freshly restarted process as stopped or trigger the resume fallback.
-    if (intentionalKills.delete(event.payload.session_id)) {
-      resumeAttemptedSessions.delete(event.payload.session_id);
-      sessionReceivedInit.delete(event.payload.session_id);
-      sessionModelConfirmed.delete(event.payload.session_id);
-      sessionModelMismatchWarned.delete(event.payload.session_id);
-      clearFallbackNotices(event.payload.session_id);
+    // Stopped on purpose (model switch, reset, suspend, close), from here or
+    // elsewhere: whoever did it owns what comes next, and a replacement may
+    // already be running.
+    if (event.payload.on_purpose) {
+      const id = event.payload.session_id;
+      const session = sessions.get(id);
+      if (session) session.isRunning = !!event.payload.running;
+      if (!event.payload.running) clearProcessing(id);
+      sessionModelConfirmed.delete(id);
+      sessionModelMismatchWarned.delete(id);
+      clearFallbackNotices(id);
       renderSessionList();
       updateStartBanner();
       return;
@@ -1919,60 +1920,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (session) {
       session.isRunning = false;
 
-      // If we tried to resume and it failed before Claude even started (no init
-      // message), retry the resume once — startup failures are often transient
-      // (CLI crash, network) and dropping to a fresh session loses all context.
-      // Only after a second failure fall back to fresh, and say so loudly.
-      if (resumeAttemptedSessions.has(event.payload.session_id) && event.payload.exit_code !== 0) {
-        resumeAttemptedSessions.delete(event.payload.session_id);
-        const receivedInit = sessionReceivedInit.has(event.payload.session_id);
-        sessionReceivedInit.delete(event.payload.session_id);
-        sessionModelConfirmed.delete(event.payload.session_id);
-        sessionModelMismatchWarned.delete(event.payload.session_id);
-        clearFallbackNotices(event.payload.session_id);
-        if (!receivedInit) {
-          const attempts = (resumeRetryCounts.get(event.payload.session_id) || 0) + 1;
-          resumeRetryCounts.set(event.payload.session_id, attempts);
-
-          if (attempts <= 1) {
-            console.log(`Resume failed for ${session.name} (exit ${event.payload.exit_code}), retrying resume once`);
-            addChatMessage(event.payload.session_id, {
-              type: "system",
-              result: `⚠️ Session failed to start (exit code ${event.payload.exit_code ?? "unknown"}) — retrying resume...`,
-            });
-            startingJsonSessions.delete(event.payload.session_id);
-            await startJsonProcess(session);
-            return;
-          }
-
-          console.log(`Resume failed twice for ${session.name}, falling back to a fresh session`);
-          resumeRetryCounts.delete(event.payload.session_id);
-          // Find the last user message to re-send after retry
-          const chatSession = chatSessions.get(event.payload.session_id);
-          if (chatSession) {
-            for (let i = chatSession.messages.length - 1; i >= 0; i--) {
-              if (chatSession.messages[i].type === "user" && chatSession.messages[i].result) {
-                pendingRetryMessages.set(event.payload.session_id, chatSession.messages[i].result!);
-                break;
-              }
-            }
-          }
-          // Clear the claudeSessionId so it starts fresh (but keep hasBeenStarted for history)
-          const oldClaudeId = session.claudeSessionId;
-          session.claudeSessionId = undefined;
-          await saveSessionToDb(session);
-          addChatMessage(event.payload.session_id, {
-            type: "system",
-            result: `**⚠️ Could not resume the previous Claude session — starting fresh.**\nClaude will NOT remember the conversation above (the chat log is kept for display only). Your last message will be re-sent to the new session.\nPrevious Claude session: \`${oldClaudeId || "unknown"}\` — its transcript may still exist in your Claude config dir; you can try \`claude --resume ${oldClaudeId || "<id>"}\` from a terminal to recover it.`,
-          });
-          // Retry
-          startingJsonSessions.delete(event.payload.session_id);
-          await startJsonProcess(session);
-          return;
-        }
-      }
-      resumeAttemptedSessions.delete(event.payload.session_id);
-      sessionReceivedInit.delete(event.payload.session_id);
       sessionModelConfirmed.delete(event.payload.session_id);
       sessionModelMismatchWarned.delete(event.payload.session_id);
       clearFallbackNotices(event.payload.session_id);
@@ -2146,13 +2093,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (popoutSessionId && session.id !== popoutSessionId) return;
     if (!chatSessions.has(session.id)) await initializeChatView(session);
     renderSessionList();
-  });
-
-  // The PR was merged, closed or ignored: close its session the normal way
-  // (recently-closed entry, process stop, UI teardown). Main window only.
-  await listen<{ session_id: string }>("pr-session-close", async (event) => {
-    if (isPopout) return;
-    if (sessions.has(event.payload.session_id)) await closeSession(event.payload.session_id);
   });
 
   // Listen for remote session creation (from mobile web)
@@ -2690,6 +2630,7 @@ async function loadSavedSessions() {
         later: parseLater(data.later),
       };
       sessions.set(session.id, session);
+      storedSessions.set(session.id, sessionRecord(session));
     }
   } catch (err) {
     console.error("Failed to load sessions:", err);
@@ -2731,6 +2672,7 @@ function adoptSessionFromDb(sessionId: string): Promise<Session | undefined> {
     // A backend-made session may sit in a folder the backend just created
     if (session.folderId && !folders.has(session.folderId)) await loadFolders();
     sessions.set(session.id, session);
+    storedSessions.set(session.id, { ...sessionRecord(session), claude_session_id: data.claude_session_id ?? null, sort_order: data.sort_order });
     return session;
   })().finally(() => adoptingSessions.delete(sessionId));
   adoptingSessions.set(sessionId, load);
@@ -2754,24 +2696,53 @@ async function loadFolders() {
   }
 }
 
+/** A session as the database has it, as far as this window knows. */
+const storedSessions = new Map<string, SessionData>();
+
+function sessionRecord(session: Session): SessionData {
+  return {
+    id: session.id,
+    name: session.name,
+    agent_type: session.agentType,
+    command: session.command,
+    working_dir: session.workingDir,
+    created_at: session.createdAt.toISOString(),
+    claude_session_id: session.claudeSessionId || null,
+    sort_order: session.sortOrder,
+    folder_id: session.folderId || null,
+    env_vars: session.envVars || null,
+  };
+}
+
+/** Another call stored these fields, so the next save needn't. */
+function noteStored(sessionId: string, fields: Partial<SessionData>) {
+  const stored = storedSessions.get(sessionId);
+  if (stored) Object.assign(stored, fields);
+}
+
+/**
+ * Store what this window changed about a session since it last did. Only that:
+ * the rest of its copy may be behind another window or the backend.
+ */
 async function saveSessionToDb(session: Session) {
-  void emit("hub-session-saved", { id: session.id, name: session.name, from: windowLabel });
   if (isPopout && session.id === popoutSessionId) void refreshPopoutTitle();
+  const record = sessionRecord(session);
+  const stored = storedSessions.get(session.id);
+  storedSessions.set(session.id, record);
   try {
-    const data: SessionData = {
-      id: session.id,
-      name: session.name,
-      agent_type: session.agentType,
-      command: session.command,
-      working_dir: session.workingDir,
-      created_at: session.createdAt.toISOString(),
-      claude_session_id: session.claudeSessionId || null,
-      sort_order: session.sortOrder,
-      folder_id: session.folderId || null,
-      env_vars: session.envVars || null,
-    };
-    await invoke("save_session", { session: data });
+    if (!stored) {
+      await invoke("save_session", { session: record });
+      return;
+    }
+    const changes = Object.fromEntries(
+      Object.entries(record).filter(([k, v]) => k !== "created_at" && v !== stored[k as keyof SessionData]));
+    if (Object.keys(changes).length) {
+      await invoke("update_session", { sessionId: session.id, changes, from: windowLabel });
+    }
   } catch (err) {
+    // Not stored after all: have the next save include it
+    if (stored) storedSessions.set(session.id, stored);
+    else storedSessions.delete(session.id);
     console.error("Failed to save session:", err);
   }
 }
@@ -2802,11 +2773,7 @@ async function moveSessionToFolder(sessionId: string, folderId: string | null) {
   const session = sessions.get(sessionId);
   if (!session) return;
   session.folderId = folderId || undefined;
-  try {
-    await invoke("update_session_folder", { sessionId, folderId });
-  } catch (err) {
-    console.error("Failed to update session folder:", err);
-  }
+  await saveSessionToDb(session);
   renderSessionList();
 }
 
@@ -2824,7 +2791,8 @@ async function toggleFolderCollapsed(folderId: string) {
 
 async function updateSessionOrders(sessionOrders: [string, number][]) {
   try {
-    await invoke("update_session_orders", { sessionOrders });
+    await invoke("update_session_orders", { sessionOrders, from: windowLabel });
+    for (const [id, order] of sessionOrders) noteStored(id, { sort_order: order });
   } catch (err) {
     console.error("Failed to update session orders:", err);
   }
@@ -3046,7 +3014,7 @@ async function saveSessionFromModal() {
       if (session.isRunning && oldEnvVars !== session.envVars) {
         console.log(`Env vars changed on running session "${session.name}" — restarting process`);
         if (isJsonAgent(session.agentType)) {
-          await killJsonProcessIntentionally(session.id);
+          await stopJsonProcess(session.id);
           // Small delay to let the process exit cleanly
           await new Promise(r => setTimeout(r, 500));
           await startJsonProcess(session);
@@ -3653,11 +3621,6 @@ async function startSessionProcess(session: Session) {
  */
 // Track sessions currently being started to prevent race conditions
 const startingJsonSessions = new Set<string>();
-// Track sessions that attempted --resume, so we can retry without it on failure
-const resumeAttemptedSessions = new Set<string>();
-// Track sessions that received an init message from Claude during current run
-// (if Claude never sent init, the process failed before actually starting)
-const sessionReceivedInit = new Set<string>();
 // Sessions whose model has been confirmed by the CLI *this run* - from an init
 // message, or from any assistant message (the only signal on a --resume run,
 // which emits no init). Until then chatSession.model may be from an older run.
@@ -3668,36 +3631,24 @@ const sessionModelMismatchWarned = new Set<string>();
 // Refusal fallbacks already announced this run, keyed "sessionId:from>to", so
 // a session that keeps falling back on every turn gets one notice, not one per turn.
 const sessionFallbackNoticed = new Set<string>();
-// Track pending user messages that need to be re-sent after a retry
-const pendingRetryMessages = new Map<string, string>();
-// Count consecutive failed resume attempts per session, so we can retry the
-// resume once before falling back to a fresh (context-less) session
-const resumeRetryCounts = new Map<string, number>();
-// Sessions killed on purpose (model switch, reset, suspend, close). Their exit
-// events are expected: the initiator manages state and any restart, so the
-// exit handler must not run crash/retry handling — a stale exit event landing
-// after the replacement process started would clobber it.
-const intentionalKills = new Set<string>();
+/** The turn is over, without the "stopped unexpectedly" alarm. */
+function clearProcessing(sessionId: string) {
+  const cs = chatSessions.get(sessionId);
+  if (!cs?.isProcessing) return;
+  cs.isProcessing = false;
+  updateSessionActivityIndicator(sessionId, false);
+  const thinkingEl = cs.containerEl.querySelector(".chat-thinking") as HTMLElement;
+  if (thinkingEl) thinkingEl.style.display = "none";
+}
 
-/**
- * Kill a session's JSON process as part of a deliberate restart/shutdown.
- * Marks the exit as expected and clears the processing UI without the
- * "stopped unexpectedly" alarm.
- */
-async function killJsonProcessIntentionally(sessionId: string): Promise<void> {
-  intentionalKills.add(sessionId);
+/** Stop a session's process as part of a restart or shutdown. */
+async function stopJsonProcess(sessionId: string): Promise<void> {
   try {
     await invoke("kill_json_process", { sessionId });
   } catch {
     // Might already be dead
   }
-  const cs = chatSessions.get(sessionId);
-  if (cs && cs.isProcessing) {
-    cs.isProcessing = false;
-    updateSessionActivityIndicator(sessionId, false);
-    const thinkingEl = cs.containerEl.querySelector(".chat-thinking") as HTMLElement;
-    if (thinkingEl) thinkingEl.style.display = "none";
-  }
+  clearProcessing(sessionId);
 }
 
 /**
@@ -3729,9 +3680,6 @@ async function startJsonProcess(session: Session) {
 
   // For claude-json sessions, determine if we should resume
   const shouldResume = session.hasBeenStarted === true && !!session.claudeSessionId;
-  if (shouldResume) {
-    resumeAttemptedSessions.add(session.id);
-  }
 
   chatSession.statusEl.textContent = "Starting...";
   chatSession.statusEl.className = "chat-status";
@@ -3797,7 +3745,7 @@ async function suspendSession(sessionId: string): Promise<void> {
   if (!session || !session.isRunning) return;
 
   if (isJsonAgent(session.agentType)) {
-    await killJsonProcessIntentionally(sessionId);
+    await stopJsonProcess(sessionId);
   } else {
     await invoke("kill_pty", { sessionId });
   }
@@ -3839,7 +3787,7 @@ async function restartSession(sessionId: string): Promise<void> {
     }
   }
   if (isJsonAgent(session.agentType)) {
-    await killJsonProcessIntentionally(sessionId);
+    await stopJsonProcess(sessionId);
   } else {
     await invoke("kill_pty", { sessionId });
   }
@@ -3871,48 +3819,34 @@ async function closeSession(sessionId: string) {
     return;
   }
 
-  // Save to recently closed database before deleting
-  const closedSession: RecentlyClosedSession = {
-    id: session.id,
-    name: session.name,
-    agentType: session.agentType,
-    command: session.command,
-    workingDir: session.workingDir,
-    claudeSessionId: session.claudeSessionId,
-    closedAt: new Date(),
-  };
-  await saveRecentlyClosed(closedSession);
-  await loadRecentlyClosed(); // Refresh the list from database
-
-  // Kill process (PTY or JSON)
-  if (isJsonAgent(session.agentType)) {
-    killJsonProcessIntentionally(sessionId);
-    // Remove chat UI
-    const chatSession = chatSessions.get(sessionId);
-    if (chatSession) {
-      chatSession.containerEl.remove();
-      chatSessions.delete(sessionId);
-    }
-  } else {
-    invoke("kill_pty", { sessionId });
-    // Remove terminal DOM
-    const wrapper = terminalContainerEl.querySelector(`[data-session-id="${sessionId}"]`);
-    if (wrapper) {
-      session.terminal?.dispose();
-      wrapper.remove();
-    }
+  try {
+    // Stops it, files it under recently closed and removes it; the
+    // "session-closed" event then takes it off every window
+    await invoke("close_session", { sessionId });
+  } catch (err) {
+    console.error("Failed to close session:", err);
+    showToast(`Couldn't close "${session.name}": ${err}`);
   }
+}
 
-  // Delete from database (including terminal buffer)
-  await deleteSessionFromDb(sessionId);
-  await deleteTerminalBuffer(sessionId);
+/** Take a closed session off this window. */
+function removeClosedSession(sessionId: string) {
+  const session = sessions.get(sessionId);
+  if (!session) return;
+  const chatSession = chatSessions.get(sessionId);
+  if (chatSession) {
+    chatSession.containerEl.remove();
+    chatSessions.delete(sessionId);
+  }
+  session.terminal?.dispose();
+  terminalContainerEl.querySelector(`[data-session-id="${sessionId}"]`)?.remove();
 
   sessions.delete(sessionId);
+  storedSessions.delete(sessionId);
   poppedOutSessions.delete(sessionId);
-  void emit("hub-session-closed", { id: sessionId });
 
   // Switch to another session or show empty state
-  if (activeSessionId === sessionId) {
+  if (activeSessionId === sessionId && !isPopout) {
     const remaining = Array.from(sessions.values()).filter((s) => !s.later).map((s) => s.id);
     if (remaining.length > 0) {
       switchToSession(remaining[remaining.length - 1]);
@@ -3921,7 +3855,6 @@ async function closeSession(sessionId: string) {
       updateView();
     }
   }
-
   renderSessionList();
 }
 
@@ -3968,20 +3901,6 @@ async function restoreRecentlyClosed(index: number) {
 }
 
 // Database helpers for recently closed sessions
-async function saveRecentlyClosed(session: RecentlyClosedSession): Promise<void> {
-  await invoke("save_recently_closed", {
-    session: {
-      id: session.id,
-      name: session.name,
-      agent_type: session.agentType,
-      command: session.command,
-      working_dir: session.workingDir,
-      claude_session_id: session.claudeSessionId || null,
-      closed_at: session.closedAt.toISOString(),
-    },
-  });
-}
-
 async function loadRecentlyClosed(): Promise<void> {
   try {
     const data = await invoke<Array<{
@@ -6538,7 +6457,7 @@ async function handleSlashCommand(sessionId: string, command: string): Promise<b
 
       // Kill the current process if running
       if (session.isRunning) {
-        await killJsonProcessIntentionally(sessionId);
+        await stopJsonProcess(sessionId);
         session.isRunning = false;
       }
 
@@ -6639,7 +6558,7 @@ async function handleSlashCommand(sessionId: string, command: string): Promise<b
 
         // Kill, save, restart
         if (session.isRunning) {
-          await killJsonProcessIntentionally(sessionId);
+          await stopJsonProcess(sessionId);
           session.isRunning = false;
         }
         await saveSessionToDb(session);
@@ -6701,7 +6620,7 @@ async function handleSlashCommand(sessionId: string, command: string): Promise<b
 
       // Kill the current process if running
       if (session.isRunning) {
-        await killJsonProcessIntentionally(sessionId);
+        await stopJsonProcess(sessionId);
         session.isRunning = false;
       }
 
@@ -6726,7 +6645,7 @@ async function handleSlashCommand(sessionId: string, command: string): Promise<b
       for (const [sid, sess] of sessions) {
         if (sess.isRunning && sid !== sessionId) {
           try {
-            await killJsonProcessIntentionally(sid);
+            await stopJsonProcess(sid);
             sess.isRunning = false;
             const cs = chatSessions.get(sid);
             if (cs) {
@@ -8409,9 +8328,6 @@ function addChatMessage(sessionId: string, message: ClaudeJsonMessage, persist =
 
   // For init messages, only save the first one - ignore subsequent ones
   if (message.type === "system" && message.subtype === "init") {
-    // Mark that Claude actually started (sent an init message) for this session
-    sessionReceivedInit.add(sessionId);
-    resumeRetryCounts.delete(sessionId);
     const hasInit = chatSession.messages.some(
       m => m.type === "system" && m.subtype === "init"
     );
@@ -8421,7 +8337,6 @@ function addChatMessage(sessionId: string, message: ClaudeJsonMessage, persist =
         const session = sessions.get(sessionId);
         if (session) {
           session.claudeSessionId = message.session_id;
-          saveSessionToDb(session);
         }
       }
       return; // Don't render or save duplicate init
@@ -8592,9 +8507,8 @@ function addChatMessage(sessionId: string, message: ClaudeJsonMessage, persist =
     if (message.session_id) {
       const session = sessions.get(sessionId);
       if (session) {
-        session.claudeSessionId = message.session_id;
+        session.claudeSessionId = message.session_id; // the backend stores it
         session.hasBeenStarted = true;
-        saveSessionToDb(session);
       }
     }
     // Store cwd for relative path display in tool calls
@@ -10485,17 +10399,6 @@ async function saveTerminalBuffer(session: Session): Promise<void> {
 }
 
 /**
- * Delete terminal buffer from database when session is deleted.
- */
-async function deleteTerminalBuffer(sessionId: string): Promise<void> {
-  try {
-    await invoke("delete_terminal_buffer", { sessionId });
-  } catch (err) {
-    console.error("Failed to delete terminal buffer:", err);
-  }
-}
-
-/**
  * Save all active terminal buffers before app closes.
  * Call this on beforeunload or similar cleanup events.
  */
@@ -11233,20 +11136,7 @@ async function resumeClaudeSession(claudeSessionId: string, project: string): Pr
 
   sessions.set(newSession.id, newSession);
 
-  // Save to database
-  const data: SessionData = {
-    id: newSession.id,
-    name: newSession.name,
-    agent_type: newSession.agentType,
-    command: newSession.command,
-    working_dir: newSession.workingDir,
-    created_at: newSession.createdAt.toISOString(),
-    claude_session_id: newSession.claudeSessionId || null,
-    sort_order: newSession.sortOrder,
-    folder_id: newSession.folderId || null,
-    env_vars: newSession.envVars || null,
-  };
-  await invoke("save_session", { session: data });
+  await saveSessionToDb(newSession);
 
   renderSessionList();
   await switchToSession(newSession.id);

@@ -173,8 +173,7 @@ pub fn settle_queued(session_id: &str, uuid: &str, state: &str) {
     // No window knows about it, so saving and showing it falls to us
     if let Some(message) = take_by_uuid(&LEFT_QUEUED, session_id, uuid).filter(|_| state != "cancelled") {
         let shown = as_typed(&message);
-        append_session_message(session_id, shown.clone());
-        publish("json-process-message", json!({ "session_id": session_id, "message": shown }));
+        lifecycle::post_message(session_id, shown);
         // The keeper is about to be told it is dealt with
         persist_session_messages(session_id);
     }

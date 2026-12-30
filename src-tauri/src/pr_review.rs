@@ -871,12 +871,13 @@ fn on_push(cfg: &PrReviewConfig, mut pr: PrReview, new_sha: &str) -> Result<PrRe
 /// Stop the PR's session, remove its worktree and mark it `state`.
 fn teardown(cfg: &PrReviewConfig, mut pr: PrReview, state: &str) -> Result<PrReview, String> {
     if let Some(session_id) = pr.session_id.take() {
-        // The main window owns closing a session (recently-closed, UI teardown)
-        publish("pr-session-close", serde_json::json!({ "session_id": session_id }));
+        if let Err(e) = crate::lifecycle::close_session(session_id.clone()) {
+            eprintln!("[pr] couldn't close session {}: {}", session_id, e);
+        }
     }
     if let Some(path) = pr.worktree_path.take() {
         let (cfg, repo, n) = (cfg.clone(), pr.repo.clone(), pr.number);
-        // Give the frontend a moment to stop the process that's sitting in it
+        // Give the process that's sitting in it a moment to stop
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(3));
             remove_worktree(&cfg, &repo, n, &path);
