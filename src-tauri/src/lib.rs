@@ -3369,6 +3369,11 @@ fn json_spawn_failed(session_id: &str, error: String) -> String {
     error
 }
 
+/// Held while a process's start or end is both recorded and announced, so a
+/// replaced process can't be reported gone after its replacement started.
+#[cfg(not(target_os = "ios"))]
+static ANNOUNCING: Mutex<()> = Mutex::new(());
+
 /// A session's process is running: make it reachable and say so.
 #[cfg(not(target_os = "ios"))]
 fn register_json_process(
@@ -3378,6 +3383,7 @@ fn register_json_process(
     broadcaster: broadcast::Sender<String>,
     kept: bool,
 ) {
+    let announcing = ANNOUNCING.lock();
     JSON_PROCESSES.lock().insert(session_id.to_string(), JsonProcess { stdin, child_id, kept });
     JSON_BROADCASTERS.lock().insert(session_id.to_string(), broadcaster);
 
@@ -3389,6 +3395,8 @@ fn register_json_process(
 
     // Notify that process started
     publish("json-process-started", serde_json::json!({ "session_id": session_id }));
+
+    drop(announcing);
 
     // Notify WebSocket clients that session started
     broadcast_session_status(session_id, true);
@@ -3520,6 +3528,7 @@ fn forget_session_messages(session_id: &str) {
 fn finish_json_process(session_id: &str, child_id: u32, ended: Result<Option<i32>, String>) {
     match ended {
         Ok(code) => {
+            let _announcing = ANNOUNCING.lock();
             // Stopping one on purpose, or replacing it, gives up its slot first
             let on_purpose = JSON_PROCESSES.lock().get(session_id).map(|p| p.child_id) != Some(child_id);
             let retrying = !on_purpose && lifecycle::ended(session_id, code);
