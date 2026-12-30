@@ -170,6 +170,8 @@ before the web server or the window can start anything.
   handled is saved in `kept_runs` in the same transaction as the messages it
   produced; that is what keeps a restart from losing or repeating any. A
   message made from output must go through `append_session_message_from`.
+- The newest copy of the app wins. The one it replaced lets its sessions go
+  without saving (the rest is replayed to the new copy) and won't start any.
 - What isn't in the output (turn in progress, queued messages) is kept in the
   run's note. The window gets it back through `json_session_state`.
 - Off via "Keep sessions running while the app restarts" in Settings; sessions

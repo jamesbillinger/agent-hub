@@ -84,12 +84,13 @@ company management software. Check both on the first phase 1 build.
   that does stop sessions.
 - Plain terminal sessions are left out and still stop with the app.
 
-**Built on branch `keeper` 2026-12-30, tested in the dev app, not released.**
+**Built on branch `keeper` 2026-12-30, released in v0.1.164.**
 Passed: app killed 5 times mid-stream (no line lost, repeated or reordered),
 a Claude tool call running across a kill, messages queued across a kill, a
 process ending while the app was down, Restart, Quit, Quit and reopen at once,
-keeper killed, setting off. Still to check: the real updater with a signed and
-notarized build.
+keeper killed, setting off. Also a Developer ID signed build updated through the
+real updater mid-command, and a second copy of the app taking the sessions over.
+Still to check: the notarized release itself.
 
 ### 2. Backend out of the UI
 
