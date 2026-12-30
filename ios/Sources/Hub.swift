@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// The connection to the Mac and everything it has told us.
+/// The connection to one Mac and everything it has told us.
 @MainActor @Observable
 final class Hub {
     enum Link: Equatable { case connecting, connected, offline(String) }
@@ -22,14 +22,18 @@ final class Hub {
         var id: String { uuid }
     }
 
-    private(set) var account = Account.load()
+    let id: UUID
+    private(set) var account: Account?
+    /// Signed out, or the Mac said its name
+    @ObservationIgnored var changed: () -> Void = {}
+    /// The session list arrived
+    @ObservationIgnored var listed: () -> Void = {}
     private(set) var link = Link.connecting
-    private(set) var host = ""
     private(set) var sections: [Section] = []
     private(set) var sessions: [String: Session] = [:]
     private(set) var transcripts: [String: Transcript] = [:]
     private(set) var queues: [String: [Queued]] = [:]
-    private(set) var outbox: [Outgoing] = Hub.loadOutbox() { didSet { Hub.saveOutbox(outbox) } }
+    private(set) var outbox: [Outgoing] = [] { didSet { saveOutbox() } }
     /// A turn ended in a session that isn't open
     var banner: Incoming?
     /// A session to go to, from a notification, a search result or a new one
@@ -53,10 +57,10 @@ final class Hub {
 
     // MARK: Connecting
 
-    func signIn(_ account: Account) {
-        Account.save(account)
+    init(_ account: Account? = nil) {
         self.account = account
-        connect()
+        id = account?.id ?? UUID()
+        outbox = loadOutbox()
     }
 
     /// The person's choice: also has the Mac stop sending notifications here.
@@ -67,7 +71,6 @@ final class Hub {
 
     private func signOut() {
         disconnect()
-        Account.save(nil)
         account = nil
         sections = []
         sessions = [:]
@@ -75,6 +78,8 @@ final class Hub {
         queues = [:]
         outbox = []
         viewing = []
+        try? FileManager.default.removeItem(at: outboxFile)
+        changed()
     }
 
     func connect() {
@@ -172,13 +177,17 @@ final class Hub {
         switch m.type {
         case "hello":
             link = .connected
-            host = m.host ?? ""
+            if let name = m.host, account?.name != name {
+                account?.name = name
+                changed()
+            }
             if let onScreen { request(onScreen) }
             flushOutbox()
-            if let registration { post(registration) }
+            sendRegistration()
         case "sessions":
             sections = m.sections ?? []
             sessions = Dictionary((m.sessions ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            listed()
         case "status":
             guard let id = m.session else { return }
             sessions[id]?.running = m.running ?? false
@@ -251,6 +260,12 @@ final class Hub {
         if let onScreen { request(onScreen) }
     }
 
+    /// Another Mac is shown now.
+    func closeAll() {
+        if let onScreen { post(["type": "close", "session": onScreen]) }
+        viewing = []
+    }
+
     /// Without a connection this waits for the next "hello".
     private func request(_ session: String) {
         guard link == .connected else { return }
@@ -271,12 +286,12 @@ final class Hub {
 
     // MARK: Notifications
 
-    /// Told to the Mac on every connection: the token can change at any time.
+    /// Told to every Mac on every connection: the token can change at any time.
     /// "Off" too, since it may have been chosen without a connection.
-    @ObservationIgnored private var registration: [String: Any]? =
+    private static var registration: [String: Any]? =
         UserDefaults.standard.string(forKey: AppDelegate.setting) ?? "off" == "off" ? ["type": "push", "when": "off"] : nil
 
-    func notify(_ when: String, token: Data?) {
+    static func register(_ when: String, token: Data?) {
         if when == "off" {
             registration = ["type": "push", "when": "off"]
         } else if let token {
@@ -291,7 +306,10 @@ final class Hub {
                 "topic": Bundle.main.bundleIdentifier ?? "", "team": team, "sandbox": sandbox,
             ]
         }
-        if let registration { post(registration) }
+    }
+
+    func sendRegistration() {
+        if let registration = Hub.registration { post(registration) }
     }
 
     // MARK: Sending
@@ -331,15 +349,15 @@ final class Hub {
         }
     }
 
-    private static let outboxFile = URL.applicationSupportDirectory.appending(path: "outbox.json")
+    private var outboxFile: URL { URL.applicationSupportDirectory.appending(path: "outbox-\(id.uuidString).json") }
 
-    private static func loadOutbox() -> [Outgoing] {
+    private func loadOutbox() -> [Outgoing] {
         guard let data = try? Data(contentsOf: outboxFile) else { return [] }
         return (try? JSONDecoder().decode([Outgoing].self, from: data)) ?? []
     }
 
-    private static func saveOutbox(_ messages: [Outgoing]) {
+    private func saveOutbox() {
         try? FileManager.default.createDirectory(at: .applicationSupportDirectory, withIntermediateDirectories: true)
-        try? JSONEncoder().encode(messages).write(to: outboxFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try? JSONEncoder().encode(outbox).write(to: outboxFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 }

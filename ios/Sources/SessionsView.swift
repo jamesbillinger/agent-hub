@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SessionsView: View {
+    @Environment(Macs.self) private var macs
     @Environment(Hub.self) private var hub
     @Binding var selected: String?
     @State private var search = ""
@@ -10,11 +11,19 @@ struct SessionsView: View {
     @State private var name = ""
     @State private var problem: String?
     @State private var creating = false
+    @State private var adding = false
     @AppStorage(AppDelegate.setting) private var notifications = "off"
     @Environment(\.chooseNotifications) private var choose
 
     var body: some View {
         List(selection: $selected) {
+            if macs.hubs.count > 1 {
+                Picker("Mac", selection: Binding(get: { hub.id }, set: { id in macs.hubs.first { $0.id == id }.map(macs.show) })) {
+                    ForEach(macs.hubs, id: \.id) { Text($0.account?.title ?? "Mac").tag($0.id) }
+                }
+                .pickerStyle(.segmented).labelsHidden()
+                .listRowBackground(Color.clear).listRowInsets(EdgeInsets()).listRowSeparator(.hidden)
+            }
             if let trouble { Label(trouble, systemImage: "wifi.slash").font(.footnote).foregroundStyle(.secondary).listRowBackground(Color.clear) }
             if search.isEmpty {
                 ForEach(hub.sections) { section in
@@ -36,7 +45,7 @@ struct SessionsView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .searchable(text: $search, prompt: "Sessions and messages")
-        .navigationTitle(hub.host.isEmpty ? "Agent Hub" : hub.host)
+        .navigationTitle(hub.account?.title ?? "Agent Hub")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             Button("New Session", systemImage: "square.and.pencil") { creating = true }.disabled(hub.link != .connected)
@@ -47,7 +56,8 @@ struct SessionsView: View {
                     Text("Always").tag("always")
                 }
                 .pickerStyle(.menu)
-                Button("Sign Out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { selected = nil; Task { await hub.leave() } }
+                Button("Add Another Mac", systemImage: "plus") { adding = true }
+                Button("Sign Out of \(hub.account?.title ?? "This Mac")", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { selected = nil; Task { await hub.leave() } }
             } label: { Image(systemName: "ellipsis.circle") }
         }
         .overlay {
@@ -57,6 +67,7 @@ struct SessionsView: View {
             } 
         }
         .sheet(isPresented: $creating) { NewSessionView().environment(hub).tint(Theme.blue).preferredColorScheme(.dark) }
+        .sheet(isPresented: $adding) { PairView(another: true).environment(macs).tint(Theme.blue).preferredColorScheme(.dark) }
         .onChange(of: notifications) {
             Task {
                 guard let why = await choose(notifications) else { return }

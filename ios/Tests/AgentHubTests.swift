@@ -48,6 +48,28 @@ final class AgentHubTests: XCTestCase {
         XCTAssertNil(hub.onScreen)
     }
 
+    @MainActor func testSeveralMacs() throws {
+        let one = Account(server: URL(string: "https://one.example.com")!, token: "1")
+        let macs = Macs([one, Account(server: URL(string: "https://two.example.com")!, token: "2")])
+        defer { for hub in macs.hubs { hub.disconnect() }; Account.save([]); UserDefaults.standard.removeObject(forKey: "mac") }
+        let (first, second) = (macs.hubs[0], macs.hubs[1])
+        macs.show(first)
+        first.open("a")
+        macs.go(to: "b", on: second)
+        XCTAssertNil(first.onScreen)
+        XCTAssertTrue(macs.hub === second && second.wanted?.session == "b")
+        // Paired again: same Mac, new token
+        macs.add(Account(server: one.server, token: "3"))
+        XCTAssertEqual(macs.hubs.map { $0.account?.token }, ["2", "3"])
+        XCTAssertEqual(macs.hub?.account?.token, "3")
+        XCTAssertEqual(Account.load().map(\.token), ["2", "3"])
+    }
+
+    func testTheSingleMacFromBeforeIsKept() throws {
+        let old = Data(#"{"server":"https:\/\/one.example.com","token":"t"}"#.utf8)
+        XCTAssertEqual(Account.single(old)?.token, "t")
+    }
+
     func testUnknownKindsAndFieldsStillDecode() throws {
         let e = try entries(#"[{"id":1,"kind":"hologram","text":"hi","sparkle":3},{"id":3,"kind":"activity","activity":{"open":true,"calls":2,"errors":1,"files":1,"subagents":0,"tools":{"Bash":2},"latest":"Bash: ls"}}]"#)
         XCTAssertEqual(e[0].kind, .notice)

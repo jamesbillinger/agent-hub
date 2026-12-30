@@ -15,7 +15,7 @@ enum Theme {
 
 /// Notifications: iOS hands out the token and the taps through here.
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
-    let hub = Hub()
+    let macs = Macs()
     static let setting = "notifications"
     private var when: String { UserDefaults.standard.string(forKey: Self.setting) ?? "off" }
 
@@ -28,7 +28,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     /// Returns a problem to show, if any.
     func choose(_ when: String) async -> String? {
         if when == "off" {
-            hub.notify("off", token: nil)
+            macs.notify("off", token: nil)
             return nil
         }
         guard (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) == true else {
@@ -39,7 +39,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     func application(_ app: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken token: Data) {
-        hub.notify(when, token: token)
+        macs.notify(when, token: token)
     }
 
     func application(_ app: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
@@ -48,7 +48,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         guard let session = response.notification.request.content.userInfo["session"] as? String else { return }
-        await MainActor.run { hub.wanted = .init(session: session) }
+        await MainActor.run { macs.find(session) }
     }
 
     /// While the app is open its own banner says it.
@@ -58,23 +58,23 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 @main
 struct AgentHubApp: App {
     @UIApplicationDelegateAdaptor private var delegate: AppDelegate
-    private var hub: Hub { delegate.hub }
+    private var macs: Macs { delegate.macs }
     @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
         WindowGroup {
             Group {
-                if hub.account == nil { PairView() } else { MainView() }
+                if let hub = macs.hub { MainView().environment(hub) } else { PairView() }
             }
-            .environment(hub)
+            .environment(macs)
             .environment(\.chooseNotifications, delegate.choose)
             .tint(Theme.blue)
             .preferredColorScheme(.dark)
         }
         .onChange(of: phase, initial: true) {
             switch phase {
-            case .active: hub.connect()
-            case .background: hub.disconnect()
+            case .active: macs.connect()
+            case .background: macs.disconnect()
             default: break
             }
         }
@@ -86,8 +86,11 @@ extension EnvironmentValues {
 }
 
 struct PairView: View {
-    @Environment(Hub.self) private var hub
-    @AppStorage("server") private var address = ""
+    @Environment(Macs.self) private var macs
+    @Environment(\.dismiss) private var dismiss
+    /// Shown over a Mac that is already there
+    var another = false
+    @State private var address = ""
     @State private var pairing: String?
     @State private var code = ""
     @State private var usePIN = false
@@ -130,8 +133,14 @@ struct PairView: View {
                     }
                 }
             }
-            .navigationTitle("Agent Hub")
+            .navigationTitle(another ? "Add a Mac" : "Agent Hub")
+            .toolbar { if another { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } } }
         }
+    }
+
+    private func done(_ account: Account) {
+        macs.add(account)
+        if another { dismiss() }
     }
 
     private func next() {
@@ -144,9 +153,9 @@ struct PairView: View {
                 let p = Pairing(server: server)
                 let code = code.trimmingCharacters(in: .whitespaces)
                 if usePIN {
-                    hub.signIn(try await p.signIn(pin: code))
+                    done(try await p.signIn(pin: code))
                 } else if let pairing {
-                    hub.signIn(try await p.pair(id: pairing, code: code))
+                    done(try await p.pair(id: pairing, code: code))
                 } else {
                     pairing = try await p.requestCode()
                 }
@@ -158,6 +167,7 @@ struct PairView: View {
 }
 
 struct MainView: View {
+    @Environment(Macs.self) private var macs
     @Environment(Hub.self) private var hub
     @SceneStorage("session") private var selected: String?
     @State private var message: String?
@@ -174,7 +184,9 @@ struct MainView: View {
             }
         }
         .overlay(alignment: .top) { banner }
-        .animation(.snappy, value: hub.banner?.session)
+        .animation(.snappy, value: told?.banner?.session)
+        // Before `wanted`, which may name a session on the Mac now shown
+        .onChange(of: hub.id) { selected = nil }
         .onChange(of: hub.wanted, initial: true) {
             guard let to = hub.wanted else { return }
             hub.wanted = nil
@@ -183,14 +195,17 @@ struct MainView: View {
         }
     }
 
+    /// The Mac with something to announce
+    private var told: Hub? { macs.hubs.first { $0.banner != nil } }
+
     @ViewBuilder private var banner: some View {
-        if let b = hub.banner, let session = b.session {
+        if let from = told, let b = from.banner, let session = b.session {
             Button {
-                hub.banner = nil
-                selected = session
+                from.banner = nil
+                macs.go(to: session, on: from)
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(b.name ?? "Session").font(.subheadline.bold()).lineLimit(1)
+                    Text((b.name ?? "Session") + (from.id == hub.id ? "" : " · \(from.account?.title ?? "")")).font(.subheadline.bold()).lineLimit(1)
                     Text(b.text ?? "").font(.footnote).foregroundStyle(.secondary).lineLimit(2)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading).padding(12)
@@ -200,9 +215,9 @@ struct MainView: View {
             .transition(.move(edge: .top).combined(with: .opacity))
             .task(id: session + (b.text ?? "")) {
                 try? await Task.sleep(for: .seconds(4))
-                if !Task.isCancelled { hub.banner = nil }
+                if !Task.isCancelled { from.banner = nil }
             }
-            .gesture(DragGesture(minimumDistance: 8).onEnded { if $0.translation.height < 0 { hub.banner = nil } })
+            .gesture(DragGesture(minimumDistance: 8).onEnded { if $0.translation.height < 0 { from.banner = nil } })
         }
     }
 }

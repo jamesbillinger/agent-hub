@@ -2,29 +2,47 @@ import Foundation
 import Security
 import UIKit
 
-/// The Mac this device is paired with. Kept in the keychain.
+/// A Mac this device is paired with. Kept in the keychain.
 struct Account: Codable, Equatable {
+    var id = UUID()
     var server: URL
     var token: String
+    /// What the Mac calls itself, once it has said so
+    var name: String?
 
-    private static let query: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "agent-hub",
-        kSecAttrAccount as String: "account",
-    ]
+    var title: String { name ?? server.host() ?? "Mac" }
 
-    static func load() -> Account? {
-        var q = query
-        q[kSecReturnData as String] = true
-        var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
-        return try? JSONDecoder().decode(Account.self, from: data)
+    private static func query(_ item: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "agent-hub",
+            kSecAttrAccount as String: item,
+        ]
     }
 
-    static func save(_ account: Account?) {
-        SecItemDelete(query as CFDictionary)
-        guard let account, let data = try? JSONEncoder().encode(account) else { return }
-        var q = query
+    private static func read(_ item: String) -> Data? {
+        var q = query(item)
+        q[kSecReturnData as String] = true
+        var out: CFTypeRef?
+        return SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess ? out as? Data : nil
+    }
+
+    static func load() -> [Account] {
+        if let data = read("macs") { return (try? JSONDecoder().decode([Account].self, from: data)) ?? [] }
+        return read("account").flatMap(single).map { [$0] } ?? []
+    }
+
+    /// From before there could be several
+    static func single(_ data: Data) -> Account? {
+        struct Old: Decodable { let server: URL, token: String }
+        return (try? JSONDecoder().decode(Old.self, from: data)).map { Account(server: $0.server, token: $0.token) }
+    }
+
+    static func save(_ accounts: [Account]) {
+        SecItemDelete(query("account") as CFDictionary)
+        SecItemDelete(query("macs") as CFDictionary)
+        guard !accounts.isEmpty, let data = try? JSONEncoder().encode(accounts) else { return }
+        var q = query("macs")
         q[kSecValueData as String] = data
         q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         SecItemAdd(q as CFDictionary, nil)
