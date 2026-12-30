@@ -108,6 +108,8 @@ struct PairView: View {
                     SwiftUI.Section {
                         TextField(usePIN ? "PIN" : "Code", text: $code).keyboardType(.numberPad).textContentType(.oneTimeCode)
                             .font(.title2.monospacedDigit())
+                            // The iPad's keypad covers the button
+                            .onChange(of: code) { if !usePIN, pairing != nil, code.count == 6, !working { next() } }
                     } footer: {
                         Text(usePIN ? "The PIN from Settings in Agent Hub on your Mac." : "Agent Hub on your Mac is showing a six-digit code.")
                     }
