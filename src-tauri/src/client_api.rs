@@ -38,6 +38,7 @@ use tokio::sync::mpsc::UnboundedSender;
 const API: u32 = 1;
 const PAGE: usize = 60;
 const MAX_PAGE: usize = 300;
+const SILENCE: Duration = Duration::from_secs(60);
 
 struct Client {
     tx: UnboundedSender<String>,
@@ -89,6 +90,26 @@ pub fn appended(session_id: &str, message: &Value) {
     }
 }
 
+/// A session's whole history was stored anew.
+pub fn replaced(session_id: &str, messages: &[Value]) {
+    let mut views = VIEWS.lock();
+    let Some(view) = views.get_mut(session_id) else { return };
+    view.transcript = Transcript::build(messages);
+    let (entries, more) = view.transcript.page(None, PAGE);
+    let (running, busy) = (is_running(session_id), is_busy(session_id));
+    send_to(&view.viewers, json!({
+        "type": "transcript", "session": session_id, "entries": entries, "more": more, "running": running, "busy": running && busy,
+    }));
+}
+
+/// A session's process is gone and cleared away.
+pub fn process_gone(session_id: &str) {
+    if !CLIENTS.lock().is_empty() {
+        send_all(status(session_id));
+        sessions_changed();
+    }
+}
+
 /// Everything the windows are told passes here too.
 pub fn on_event(name: &str, payload: &Value) {
     if CLIENTS.lock().is_empty() {
@@ -96,12 +117,22 @@ pub fn on_event(name: &str, payload: &Value) {
     }
     let session = payload["session_id"].as_str();
     match name {
-        "json-process-started" | "json-process-exit" | "session-busy" => {
+        "json-process-started" | "session-busy" => {
             if let Some(id) = session {
                 send_all(status(id));
             }
             if name != "session-busy" {
                 sessions_changed();
+            }
+        }
+        // It stays registered until its history is saved; see `process_gone`
+        "json-process-exit" => {
+            if let Some(id) = session {
+                let replaced = payload["running"] == true;
+                let retrying = payload["retrying"] == true;
+                send_all(if replaced { status(id) } else {
+                    json!({ "type": "status", "session": id, "running": retrying, "busy": false })
+                });
             }
         }
         "session-queue" => {
@@ -246,22 +277,33 @@ fn open(client: u64, tx: &UnboundedSender<String>, session_id: &str, limit: usiz
     Ok(())
 }
 
-/// A session imported from Claude's own files may have no history of ours yet.
+/// Load a session's history, taking it over from Claude's own files for an
+/// imported session that has none here yet.
 fn load_history(session_id: &str) {
     ensure_session_messages_loaded(session_id);
-    if SESSION_MESSAGES.lock().get(session_id).is_some_and(|m| !m.is_empty()) {
+    let known = SESSION_MESSAGES.lock().get(session_id).is_some_and(|m| !m.is_empty());
+    if known || has_stored_history(session_id) {
         return;
     }
-    if let Some(history) = get_session_history(session_id) {
-        let mut saved = SESSION_MESSAGES_SAVED.lock();
-        let mut messages = SESSION_MESSAGES.lock();
-        let ours = messages.entry(session_id.to_string()).or_default();
-        if ours.is_empty() {
-            // Not ours to save: Claude's files have it
-            saved.insert(session_id.to_string(), history.len());
-            *ours = history;
-        }
+    let Some(history) = get_session_history(session_id) else { return };
+    let mut messages = SESSION_MESSAGES.lock();
+    let ours = messages.entry(session_id.to_string()).or_default();
+    if ours.is_empty() && SESSION_MESSAGES_LOADED.lock().contains(session_id) {
+        *ours = history;
+        SESSION_MESSAGES_DIRTY.lock().insert(session_id.to_string());
     }
+}
+
+/// Also true when it can't be told, or can't be read.
+fn has_stored_history(session_id: &str) -> bool {
+    DB_CONNECTION
+        .lock()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM terminal_buffers WHERE session_id = ?1) OR EXISTS(SELECT 1 FROM history_chunks WHERE session_id = ?1)",
+            [session_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(true)
 }
 
 fn close(client: u64, session_id: &str) {
@@ -277,10 +319,7 @@ fn close(client: u64, session_id: &str) {
     };
     // Loaded only to be looked at: histories run to hundreds of MB
     if unused && !is_running(session_id) {
-        persist_session_messages(session_id);
-        if !SESSION_MESSAGES_DIRTY.lock().contains(session_id) {
-            forget_session_messages(session_id);
-        }
+        unload_session_messages(session_id);
     }
 }
 
@@ -305,12 +344,15 @@ fn handle(client: u64, tx: &UnboundedSender<String>, m: &Value) -> Result<Value,
             return Ok(json!({ "entries": entries, "more": more }));
         }
         "steps" => {
+            // Freed when the process ended
+            load_history(session);
             let messages = SESSION_MESSAGES.lock();
             let range = entry_range(session, m)?;
             let all = messages.get(session).and_then(|all| all.get(range)).ok_or("Not there")?;
             return Ok(json!({ "steps": transcript::steps(all) }));
         }
         "image" => {
+            load_history(session);
             let messages = SESSION_MESSAGES.lock();
             let at = *entry_range(session, m)?.start();
             let message = messages.get(session).and_then(|all| all.get(at)).ok_or("Not there")?;
@@ -416,9 +458,15 @@ fn start_chat(session_id: &str) -> Result<(), String> {
     if s.agent_type != "claude-json" {
         return Err("Not a chat session".into());
     }
-    let resume = s.claude_session_id.is_some();
+    // The Mac's window gives a new session its conversation id before Claude has
+    // heard of it: with nothing said yet there is nothing to resume
+    load_history(session_id);
+    let new = !has_stored_history(session_id) && SESSION_MESSAGES.lock().get(session_id).map_or(true, Vec::is_empty);
+    let conversation = s.claude_session_id.filter(|_| !new);
+    let resume = conversation.is_some();
     let env = pr_review::session_env(&s.id, s.env_vars.clone());
-    spawn_json_process(s.id.clone(), s.command, Some(s.working_dir), s.claude_session_id, Some(resume), env)?;
+    spawn_json_process(s.id.clone(), s.command, Some(s.working_dir), conversation, Some(resume), env)?;
+    wait_until_running(session_id)?;
     // "pr-" for history's sake: a session started without stealing the window
     publish("pr-session-started", s.id);
     Ok(())
@@ -436,8 +484,12 @@ fn send(session_id: &str, uuid: &str, text: &str, images: &Value) -> Result<(), 
     if text.trim().is_empty() && images.is_empty() {
         return Err("Nothing to send".into());
     }
-    // Sent again after a dropped connection: it already arrived
-    if SENT.lock().contains(uuid) {
+    // One at a time per session: the same message can come again on a new
+    // connection while the first is still starting the session
+    static SENDING: Lazy<Mutex<HashMap<String, Arc<Mutex<()>>>>> = Lazy::new(Default::default);
+    let gate = SENDING.lock().entry(session_id.to_string()).or_default().clone();
+    let _sending = gate.lock();
+    if already_sent(session_id, uuid) {
         return Ok(());
     }
     start_chat(session_id)?;
@@ -470,6 +522,16 @@ fn send(session_id: &str, uuid: &str, text: &str, images: &Value) -> Result<(), 
         std::thread::spawn(move || persist_session_messages(&id));
     }
     Ok(())
+}
+
+/// Whether a message arrived before, also before the app was restarted.
+fn already_sent(session_id: &str, uuid: &str) -> bool {
+    if SENT.lock().contains(uuid) || kept::queued(session_id).iter().any(|m| m["uuid"] == uuid) {
+        return true;
+    }
+    load_history(session_id);
+    let messages = SESSION_MESSAGES.lock();
+    messages.get(session_id).is_some_and(|all| all.iter().rev().take(2000).any(|m| m["uuid"] == uuid))
 }
 
 static SENT: Lazy<Mutex<HashSet<String>>> = Lazy::new(Default::default);
@@ -555,6 +617,9 @@ async fn serve(socket: WebSocket) {
     loop {
         let message = tokio::select! {
             m = receiver.next() => m,
+            // Not even an answer to our pings: it went out of range. As long as
+            // it counts as connected it gets no notifications.
+            _ = tokio::time::sleep(SILENCE) => break,
             _ = &mut removed => {
                 let _ = tx.send(json!({ "type": "signed_out" }).to_string());
                 break;

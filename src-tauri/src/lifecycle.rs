@@ -102,6 +102,7 @@ pub fn close_session(session_id: String) -> Result<(), String> {
         })?;
     }
     RUNS.lock().remove(&session_id);
+    PENDING_DELIVERY.lock().remove(&session_id);
     kill_json_process(session_id.clone())?;
     kill_pty(session_id.clone())?;
     forget_session_messages(&session_id);
@@ -138,6 +139,10 @@ enum Trouble {
 
 struct Run {
     launch: Launch,
+    /// Once it runs
+    pid: Option<u32>,
+    /// The user pressed Esc: what was written before that is withdrawn
+    interrupted: bool,
     at: Instant,
     /// Claude has said something, so the conversation is there
     started: bool,
@@ -162,8 +167,21 @@ static RETRIED: Lazy<Mutex<std::collections::HashSet<String>>> = Lazy::new(Defau
 pub fn launching(session_id: &str, launch: Launch) {
     RUNS.lock().insert(
         session_id.to_string(),
-        Run { launch, at: Instant::now(), started: false, trouble: None, unread: Vec::new() },
+        Run { launch, pid: None, interrupted: false, at: Instant::now(), started: false, trouble: None, unread: Vec::new() },
     );
+}
+
+pub fn registered(session_id: &str, pid: u32) {
+    if let Some(run) = RUNS.lock().get_mut(session_id) {
+        run.pid = Some(pid);
+    }
+}
+
+pub fn interrupted(session_id: &str) {
+    if let Some(run) = RUNS.lock().get_mut(session_id) {
+        run.interrupted = true;
+        run.unread.clear();
+    }
 }
 
 /// `data` was written to the session's process.
@@ -211,7 +229,7 @@ fn judge(run: &Run, code: Option<i32>, retried: bool) -> Verdict {
     if run.trouble == Some(Trouble::NoConversation) {
         return Verdict::StartFresh;
     }
-    if run.at.elapsed() > STARTUP {
+    if run.at.elapsed() > STARTUP || (run.interrupted && run.unread.is_empty()) {
         return Verdict::Leave;
     }
     // Failing twice for no reason we know says nothing about the conversation,
@@ -221,8 +239,16 @@ fn judge(run: &Run, code: Option<i32>, retried: bool) -> Verdict {
 
 /// The session's current process ended by itself. True if it is being started
 /// again, so nobody should report it as stopped.
-pub fn ended(session_id: &str, code: Option<i32>) -> bool {
-    let Some(run) = RUNS.lock().remove(session_id) else { return false };
+pub fn ended(session_id: &str, pid: u32, code: Option<i32>) -> bool {
+    let run = {
+        let mut runs = RUNS.lock();
+        // A new start may already have taken over the record
+        if runs.get(session_id).and_then(|r| r.pid) != Some(pid) {
+            return false;
+        }
+        runs.remove(session_id)
+    };
+    let Some(run) = run else { return false };
     if EXITING.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
@@ -267,15 +293,17 @@ pub fn ended(session_id: &str, code: Option<i32>) -> bool {
         if find_session(&session_id).is_none() {
             return;
         }
-        if let Err(e) = spawn_json_process(session_id.clone(), command, working_dir, claude_session_id, Some(resume), env_vars) {
-            eprintln!("[lifecycle] {}: {}", session_id, e);
+        let sent = spawn_json_process(session_id.clone(), command, working_dir, claude_session_id, Some(resume), env_vars)
+            .and_then(|_| wait_until_running(&session_id))
+            .and_then(|_| run.unread.iter().try_for_each(|data| write_to_process(session_id.clone(), data.clone())));
+        let Err(e) = sent else { return };
+        eprintln!("[lifecycle] {}: {}", session_id, e);
+        if !json_process_alive(&session_id) {
             publish("json-process-exit", json!({ "session_id": session_id, "exit_code": code }));
-            return;
         }
-        for data in run.unread {
-            if let Err(e) = write_to_process(session_id.clone(), data) {
-                eprintln!("[lifecycle] {}: {}", session_id, e);
-            }
+        if !run.unread.is_empty() {
+            let notice = "⚠️ Your last message didn't reach Claude. Send it again.";
+            post_message(&session_id, json!({ "type": "system", "result": notice }));
         }
     });
     true
@@ -307,6 +335,8 @@ mod tests {
                 resume,
                 env_vars: None,
             },
+            pid: None,
+            interrupted: false,
             at: Instant::now(),
             started: false,
             trouble: None,
@@ -327,6 +357,22 @@ mod tests {
         assert_eq!(judge(&crashed, Some(1), true), Verdict::Leave);
         assert_eq!(judge(&run(false), Some(1), false), Verdict::Leave);
         assert_eq!(judge(&run(true), Some(0), false), Verdict::Leave);
+        // Esc: nothing to try again for, unless something was sent after it
+        assert_eq!(judge(&Run { interrupted: true, ..run(true) }, Some(130), false), Verdict::Leave);
+        let sent_after = Run { interrupted: true, unread: vec!["x".into()], ..run(true) };
+        assert_eq!(judge(&sent_after, Some(130), false), Verdict::Retry);
+    }
+
+    #[test]
+    fn a_late_exit_leaves_the_next_runs_record_alone() {
+        let launch = || run(true).launch;
+        launching("late", launch());
+        registered("late", 1);
+        launching("late", launch());
+        assert!(!ended("late", 1, Some(1)));
+        registered("late", 2);
+        assert!(RUNS.lock().get("late").is_some_and(|r| r.pid == Some(2)));
+        RUNS.lock().remove("late");
     }
 
     #[test]

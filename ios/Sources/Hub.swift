@@ -59,7 +59,13 @@ final class Hub {
         connect()
     }
 
-    func signOut() {
+    /// The person's choice: also has the Mac stop sending notifications here.
+    func leave() async {
+        _ = try? await ask("push", "", ["when": "off"])
+        signOut()
+    }
+
+    private func signOut() {
         disconnect()
         Account.save(nil)
         account = nil
@@ -266,7 +272,9 @@ final class Hub {
     // MARK: Notifications
 
     /// Told to the Mac on every connection: the token can change at any time.
-    @ObservationIgnored private var registration: [String: Any]?
+    /// "Off" too, since it may have been chosen without a connection.
+    @ObservationIgnored private var registration: [String: Any]? =
+        UserDefaults.standard.string(forKey: AppDelegate.setting) ?? "off" == "off" ? ["type": "push", "when": "off"] : nil
 
     func notify(_ when: String, token: Data?) {
         if when == "off" {

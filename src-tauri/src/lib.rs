@@ -166,6 +166,22 @@ fn json_process_alive(session_id: &str) -> bool {
         .is_some_and(|p| p.child_id != 0 && unsafe { libc::kill(p.child_id as i32, 0) } == 0)
 }
 
+/// Wait for a start someone else has under way: `spawn_json_process` returns at
+/// once when it isn't the one starting the process.
+#[cfg(not(target_os = "ios"))]
+fn wait_until_running(session_id: &str) -> Result<(), String> {
+    for _ in 0..100 {
+        if json_process_alive(session_id) {
+            return Ok(());
+        }
+        if !JSON_SPAWNING.lock().contains(session_id) && !json_process_alive(session_id) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if json_process_alive(session_id) { Ok(()) } else { Err("The session didn't start".to_string()) }
+}
+
 /// Sessions with a live process, so a window that opens later (a pop-out, a
 /// reload) knows what is already running instead of assuming nothing is.
 #[cfg(not(target_os = "ios"))]
@@ -537,27 +553,32 @@ fn broadcast_to_session_subscribers(session_id: &str, msg: &str) {
     }
 }
 
-/// Load session messages from DB into the in-memory SESSION_MESSAGES buffer.
-/// Only loads once per session (tracked by SESSION_MESSAGES_LOADED).
+/// Load session messages from DB into the in-memory SESSION_MESSAGES buffer,
+/// once per session. Returns when they are there, whoever loaded them: a caller
+/// told "loaded" too early would take the history to be empty.
+///
+/// SESSION_MESSAGES_LOADED only changes while SESSION_MESSAGES is held.
 #[cfg(not(target_os = "ios"))]
 fn ensure_session_messages_loaded(session_id: &str) {
-    let mut loaded = SESSION_MESSAGES_LOADED.lock();
-    if loaded.contains(session_id) {
+    static LOADING: Lazy<Mutex<HashMap<String, Arc<Mutex<()>>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+    if SESSION_MESSAGES_LOADED.lock().contains(session_id) {
         return;
     }
-    loaded.insert(session_id.to_string());
-    drop(loaded);
-
-    // Load from DB
-    if let Ok(Some(buffer)) = load_terminal_buffer(session_id.to_string()) {
-        let db_messages = parse_buffer_to_messages(&buffer);
-        if !db_messages.is_empty() {
-            let mut saved = SESSION_MESSAGES_SAVED.lock();
-            saved.insert(session_id.to_string(), db_messages.len());
-            let mut messages = SESSION_MESSAGES.lock();
-            // Anything appended while this loaded goes after it
-            messages.entry(session_id.to_string()).or_default().splice(0..0, db_messages);
-        }
+    let gate = LOADING.lock().entry(session_id.to_string()).or_default().clone();
+    let _loading = gate.lock();
+    if SESSION_MESSAGES_LOADED.lock().contains(session_id) {
+        return;
+    }
+    let db_messages = match load_terminal_buffer(session_id.to_string()) {
+        Ok(Some(buffer)) => parse_buffer_to_messages(&buffer),
+        _ => Vec::new(),
+    };
+    let mut saved = SESSION_MESSAGES_SAVED.lock();
+    let mut messages = SESSION_MESSAGES.lock();
+    // The whole buffer may have been stored and set meanwhile
+    if SESSION_MESSAGES_LOADED.lock().insert(session_id.to_string()) && !db_messages.is_empty() {
+        saved.insert(session_id.to_string(), db_messages.len());
+        messages.insert(session_id.to_string(), db_messages);
     }
 }
 
@@ -593,14 +614,19 @@ fn append_session_message(session_id: &str, message: serde_json::Value) {
 /// same lock as the message, so a save never covers one without the other.
 #[cfg(not(target_os = "ios"))]
 fn append_session_message_from(session_id: &str, message: serde_json::Value, source: Option<&kept::Source>) {
-    ensure_session_messages_loaded(session_id);
-    {
+    loop {
+        ensure_session_messages_loaded(session_id);
         let mut messages = SESSION_MESSAGES.lock();
+        // Cleared again in between
+        if !SESSION_MESSAGES_LOADED.lock().contains(session_id) {
+            continue;
+        }
         client_api::appended(session_id, &message);
         messages.entry(session_id.to_string()).or_default().push(message);
         if let Some(source) = source {
             kept::note_handled(session_id, source);
         }
+        break;
     }
     SESSION_MESSAGES_DIRTY.lock().insert(session_id.to_string());
 }
@@ -3415,6 +3441,7 @@ fn register_json_process(
     let announcing = ANNOUNCING.lock();
     JSON_PROCESSES.lock().insert(session_id.to_string(), JsonProcess { stdin, child_id, kept });
     JSON_BROADCASTERS.lock().insert(session_id.to_string(), broadcaster);
+    lifecycle::registered(session_id, child_id);
 
     // A fresh process has no turn in flight, whatever the last one left
     set_busy(session_id, false);
@@ -3544,20 +3571,39 @@ fn forget_session_messages(session_id: &str) {
         let mut saved = SESSION_MESSAGES_SAVED.lock();
         SESSION_MESSAGES_DIRTY.lock().remove(session_id);
         saved.remove(session_id);
-        SESSION_MESSAGES.lock().remove(session_id);
+        let mut messages = SESSION_MESSAGES.lock();
+        messages.remove(session_id);
+        SESSION_MESSAGES_LOADED.lock().remove(session_id);
     }
-    SESSION_MESSAGES_LOADED.lock().remove(session_id);
+}
+
+/// Free a session's in-memory messages if the DB has them all.
+#[cfg(not(target_os = "ios"))]
+fn unload_session_messages(session_id: &str) {
+    // Twice, for something said while the first save was writing
+    for _ in 0..2 {
+        persist_session_messages(session_id);
+        let mut saved = SESSION_MESSAGES_SAVED.lock();
+        let mut messages = SESSION_MESSAGES.lock();
+        if messages.get(session_id).map_or(0, Vec::len) == saved.get(session_id).copied().unwrap_or(0) {
+            messages.remove(session_id);
+            saved.remove(session_id);
+            SESSION_MESSAGES_LOADED.lock().remove(session_id);
+            return;
+        }
+    }
 }
 
 /// A session's process has ended: say so, save what it said, and clear up.
 #[cfg(not(target_os = "ios"))]
 fn finish_json_process(session_id: &str, child_id: u32, ended: Result<Option<i32>, String>) {
+    let mut retrying = false;
     match ended {
         Ok(code) => {
             let _announcing = ANNOUNCING.lock();
             // Stopping one on purpose, or replacing it, gives up its slot first
             let on_purpose = JSON_PROCESSES.lock().get(session_id).map(|p| p.child_id) != Some(child_id);
-            let retrying = !on_purpose && lifecycle::ended(session_id, code);
+            retrying = !on_purpose && lifecycle::ended(session_id, child_id, code);
             publish("json-process-exit", serde_json::json!({
                 "session_id": session_id,
                 "exit_code": code,
@@ -3573,6 +3619,17 @@ fn finish_json_process(session_id: &str, child_id: u32, ended: Result<Option<i32
         })),
     };
 
+    // The CLI's queue died with it. A retry sends what was in it again.
+    if !retrying && owns_session_slot(session_id, child_id) {
+        for (_, message) in PENDING_DELIVERY.lock().remove(session_id).unwrap_or_default() {
+            let text = message["result"].as_str().unwrap_or_default();
+            lifecycle::post_message(session_id, serde_json::json!({
+                "type": "system",
+                "result": format!("A queued message was never delivered:\n\n{}", text)
+            }));
+        }
+    }
+
     // Save any remaining messages to DB before cleanup
     save_session_messages_to_db(session_id);
 
@@ -3586,20 +3643,23 @@ fn finish_json_process(session_id: &str, child_id: u32, ended: Result<Option<i32
     // found". Draining stdout/stderr and save_session_messages_to_db()
     // above make that window wide enough to hit in practice on a long
     // session - exactly when a model switch is most likely.
-    if !owns_session_slot(session_id, child_id) {
-        return;
+    {
+        // A replacement registers under this too, so it can't slip in between
+        let _announcing = ANNOUNCING.lock();
+        if !owns_session_slot(session_id, child_id) {
+            return;
+        }
+        JSON_PROCESSES.lock().remove(session_id);
+        JSON_BROADCASTERS.lock().remove(session_id);
+        unload_session_messages(session_id);
+        if !retrying {
+            kept::forget_queue(session_id);
+        }
+        set_busy(session_id, false);
+        // Clear the PID from database
+        save_session_pid(session_id, None);
     }
-
-    // Clean up
-    JSON_PROCESSES.lock().remove(session_id);
-    JSON_BROADCASTERS.lock().remove(session_id);
-    // Already saved to DB
-    forget_session_messages(session_id);
-    // The CLI's queue died with it: never delivered, never persisted
-    PENDING_DELIVERY.lock().remove(session_id);
-    kept::forget_queue(session_id);
-    // Clear the PID from database
-    save_session_pid(session_id, None);
+    client_api::process_gone(session_id);
     // Notify WebSocket clients that session stopped
     broadcast_session_status(session_id, false);
 }
@@ -3659,6 +3719,7 @@ fn interrupt_json_process(session_id: String) -> Result<(), String> {
             None => return Err("Process not found".to_string()),
         }
     };
+    lifecycle::interrupted(&session_id);
     let results_before = TURN_STATE.lock().get(&session_id).map_or(0, |t| t.results);
 
     let request = serde_json::json!({
@@ -3789,7 +3850,9 @@ fn save_terminal_buffer(session_id: String, buffer_content: String) -> Result<()
             let handled = kept::handled(&session_id);
             kept::save_progress(&DB_CONNECTION.lock(), &handled)?;
             kept::saved(&handled);
-            SESSION_MESSAGES.lock().insert(session_id.clone(), db_messages);
+            let mut messages = SESSION_MESSAGES.lock();
+            client_api::replaced(&session_id, &db_messages);
+            messages.insert(session_id.clone(), db_messages);
             SESSION_MESSAGES_LOADED.lock().insert(session_id);
             return Ok(());
         }

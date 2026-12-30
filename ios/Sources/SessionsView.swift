@@ -47,7 +47,7 @@ struct SessionsView: View {
                     Text("Always").tag("always")
                 }
                 .pickerStyle(.menu)
-                Button("Sign Out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { selected = nil; hub.signOut() }
+                Button("Sign Out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { selected = nil; Task { await hub.leave() } }
             } label: { Image(systemName: "ellipsis.circle") }
         }
         .overlay {

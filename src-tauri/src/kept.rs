@@ -302,7 +302,7 @@ pub fn spawn(
     })?;
     // Whatever its previous process still had queued went with that one
     report_left_queued(session_id);
-    QUEUED.lock().remove(session_id);
+    forget_queue(session_id);
     follow(client, session_id.to_string(), key, pid, events, None);
     Ok(())
 }
@@ -361,12 +361,16 @@ fn follow(
                 }
             };
             report_left_queued(&session_id);
-            {
+            let current = {
                 let mut runs = RUN_OF.lock();
-                if runs.get(&session_id) == Some(&key) {
+                let current = runs.get(&session_id) == Some(&key);
+                if current {
                     runs.remove(&session_id);
-                    QUEUED.lock().remove(&session_id);
                 }
+                current
+            };
+            if current {
+                forget_queue(&session_id);
             }
             finish_json_process(&session_id, pid, Ok(code));
             client.forget(&key);

@@ -1557,7 +1557,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       session.claudeSessionId = changes.claude_session_id || undefined;
       session.hasBeenStarted = !!changes.claude_session_id;
     }
-    storedSessions.set(session_id, sessionRecord(session));
+    // Only these: this window may have changes of its own still to save
+    noteStored(session_id, changes);
     renderSessionList();
     if (changes.name !== undefined) refreshSessionTitles();
     if (isPopout && session_id === popoutSessionId) await refreshPopoutTitle();
