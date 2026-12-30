@@ -17,15 +17,13 @@ use serde_json::Value;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use tauri::Emitter;
+use crate::events::publish;
 
 /// Emit a Tauri event to any listeners (desktop UI). Mobile WS clients
 /// don't get these events directly — the mobile Settings page is rare
 /// enough that the simple "click Rebuild → wait" UX is acceptable for it.
 fn emit_progress(payload: serde_json::Value) {
-    if let Some(app) = crate::APP_HANDLE.lock().as_ref() {
-        let _ = app.emit("search-progress", payload);
-    }
+    publish("search-progress", payload);
 }
 
 const SCHEMA_VERSION: &str = "1";

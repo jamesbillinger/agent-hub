@@ -30,6 +30,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
+use events::publish;
 use tauri::{AppHandle, Emitter, Manager};
 #[cfg(not(target_os = "ios"))]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -42,6 +43,9 @@ use tower_http::services::ServeDir;
 // MCP server module for Claude Code integration
 #[cfg(not(target_os = "ios"))]
 mod mcp;
+
+// How the backend tells the windows something happened
+mod events;
 
 // Holds the Claude processes, so sessions outlive an app restart
 #[cfg(not(target_os = "ios"))]
@@ -1835,10 +1839,8 @@ fn sweep_caches(compact_tried: &mut HashMap<String, String>) -> Result<(), Strin
 /// Start a stopped chat session's process with --resume, as a typed message would.
 #[cfg(not(target_os = "ios"))]
 fn resume_for_sweep(s: &SessionData) -> Result<(), String> {
-    let app = APP_HANDLE.lock().clone().ok_or("App not initialized")?;
     let env = pr_review::session_env(&s.id, s.env_vars.clone());
     spawn_json_process(
-        app.clone(),
         s.id.clone(),
         s.command.clone(),
         Some(s.working_dir.clone()),
@@ -1848,7 +1850,7 @@ fn resume_for_sweep(s: &SessionData) -> Result<(), String> {
     )?;
     // Marks it running without switching to it (not remote-session-started,
     // which takes over the view and announces a mobile start)
-    let _ = app.emit("pr-session-started", s.id.clone());
+    publish("pr-session-started", s.id.clone());
     // Same settle time the PR sessions give a fresh process before writing
     std::thread::sleep(std::time::Duration::from_secs(2));
     Ok(())
@@ -1859,9 +1861,7 @@ fn resume_for_sweep(s: &SessionData) -> Result<(), String> {
 fn emit_cache_sweep(session_id: &str, kind: &str, mut extra: serde_json::Value) {
     extra["session_id"] = serde_json::json!(session_id);
     extra["kind"] = serde_json::json!(kind);
-    if let Some(app) = APP_HANDLE.lock().clone() {
-        let _ = app.emit("cache-sweep", extra);
-    }
+    publish("cache-sweep", extra);
 }
 
 /// Forget a session's recorded size and cache expiry — used by /reset, which
@@ -2778,7 +2778,6 @@ fn resolve_claude_config_dir(
 #[cfg(not(target_os = "ios"))]
 #[tauri::command]
 fn spawn_pty(
-    app: AppHandle,
     session_id: String,
     command: Option<String>,
     working_dir: Option<String>,
@@ -2930,7 +2929,6 @@ fn spawn_pty(
     let is_new_session = !resume_session.unwrap_or(false);
 
     if is_claude_command && is_new_session {
-        let app_for_detection = app.clone();
         let session_id_for_detection = session_id.clone();
         let work_dir_for_detection = work_dir.clone();
 
@@ -2953,7 +2951,7 @@ fn spawn_pty(
                     }
 
                     // Emit event to frontend
-                    let _ = app_for_detection.emit(
+                    publish(
                         "claude-session-detected",
                         ClaudeSessionDetected {
                             session_id: session_id_for_detection.clone(),
@@ -2970,14 +2968,13 @@ fn spawn_pty(
 
     // Spawn reader thread
     let session_id_clone = session_id.clone();
-    let app_clone = app.clone();
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => {
                     // EOF - process exited
-                    let _ = app_clone.emit(
+                    publish(
                         "pty-exit",
                         PtyOutput {
                             session_id: session_id_clone.clone(),
@@ -2991,7 +2988,7 @@ fn spawn_pty(
                     let data = String::from_utf8_lossy(&data_bytes).to_string();
 
                     // Emit to Tauri app
-                    let _ = app_clone.emit(
+                    publish(
                         "pty-output",
                         PtyOutput {
                             session_id: session_id_clone.clone(),
@@ -3148,7 +3145,6 @@ fn session_identity(session_id: &str) -> Option<(String, Option<String>)> {
 #[cfg(not(target_os = "ios"))]
 #[tauri::command]
 fn spawn_json_process(
-    app: AppHandle,
     session_id: String,
     command: String,
     working_dir: Option<String>,
@@ -3163,7 +3159,7 @@ fn spawn_json_process(
 
     let Some(_claim) = SpawnClaim::take(&session_id) else {
         // The caller's view was stale; tell every window it is running
-        let _ = app.emit("json-process-started", serde_json::json!({ "session_id": session_id }));
+        publish("json-process-started", serde_json::json!({ "session_id": session_id }));
         return Ok(());
     };
 
@@ -3223,7 +3219,7 @@ fn spawn_json_process(
         .unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/".to_string()));
 
     if cmd_str.trim().is_empty() {
-        return Err(json_spawn_failed(&app, &session_id, "Empty command".to_string()));
+        return Err(json_spawn_failed(&session_id, "Empty command".to_string()));
     }
 
     // Use an interactive shell to ensure PATH includes user-installed tools like nvm
@@ -3261,9 +3257,9 @@ fn spawn_json_process(
         env.push((key.clone(), set.then(|| shellexpand::tilde(value).to_string())));
     }
 
-    if kept::available(&app).map_err(|e| json_spawn_failed(&app, &session_id, e))? {
-        return kept::spawn(app.clone(), &session_id, shell, args, work_dir, &env)
-            .map_err(|e| json_spawn_failed(&app, &session_id, format!("Failed to spawn process: {}", e)));
+    if kept::available().map_err(|e| json_spawn_failed(&session_id, e))? {
+        return kept::spawn(&session_id, shell, args, work_dir, &env)
+            .map_err(|e| json_spawn_failed(&session_id, format!("Failed to spawn process: {}", e)));
     }
 
     // Create channel for stdin
@@ -3292,7 +3288,7 @@ fn spawn_json_process(
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = ready_tx.send(Err(json_spawn_failed(&app, &session_id, format!("Failed to spawn process: {}", e))));
+                    let _ = ready_tx.send(Err(json_spawn_failed(&session_id, format!("Failed to spawn process: {}", e))));
                     return;
                 }
             };
@@ -3307,7 +3303,7 @@ fn spawn_json_process(
             // Create broadcast channel for WebSocket clients
             let (broadcast_tx, _rx) = broadcast::channel::<String>(256);
 
-            register_json_process(&app, &session_id, child_id, stdin_tx.clone(), broadcast_tx.clone(), false);
+            register_json_process(&session_id, child_id, stdin_tx.clone(), broadcast_tx.clone(), false);
 
             // Signal that process is ready - WebSocket connections can now find it
             let _ = ready_tx.send(Ok(()));
@@ -3328,26 +3324,26 @@ fn spawn_json_process(
             });
 
             // Spawn tasks to handle stdout, and stderr (usually non-JSON debug output)
-            let (app_out, sid_out, tx_out) = (app.clone(), session_id.clone(), broadcast_tx.clone());
+            let (sid_out, tx_out) = (session_id.clone(), broadcast_tx.clone());
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
                     let now = chrono::Utc::now().timestamp_millis();
-                    handle_json_line(&app_out, &sid_out, line, now, false, &tx_out, None);
+                    handle_json_line(&sid_out, line, now, false, &tx_out, None);
                 }
             });
-            let (app_err, sid_err, tx_err) = (app.clone(), session_id.clone(), broadcast_tx.clone());
+            let (sid_err, tx_err) = (session_id.clone(), broadcast_tx.clone());
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
                     let now = chrono::Utc::now().timestamp_millis();
-                    handle_json_line(&app_err, &sid_err, line, now, true, &tx_err, None);
+                    handle_json_line(&sid_err, line, now, true, &tx_err, None);
                 }
             });
 
             // Wait for process to exit
             let ended = child.wait().await.map(|s| s.code()).map_err(|e| e.to_string());
-            finish_json_process(&app, &session_id, child_id, ended);
+            finish_json_process(&session_id, child_id, ended);
         });
     });
 
@@ -3363,15 +3359,14 @@ fn spawn_json_process(
 
 /// Tell the windows a session couldn't start; returns the error for the caller.
 #[cfg(not(target_os = "ios"))]
-fn json_spawn_failed(app: &AppHandle, session_id: &str, error: String) -> String {
-    let _ = app.emit("json-process-error", serde_json::json!({ "session_id": session_id, "error": &error }));
+fn json_spawn_failed(session_id: &str, error: String) -> String {
+    publish("json-process-error", serde_json::json!({ "session_id": session_id, "error": &error }));
     error
 }
 
 /// A session's process is running: make it reachable and say so.
 #[cfg(not(target_os = "ios"))]
 fn register_json_process(
-    app: &AppHandle,
     session_id: &str,
     child_id: u32,
     stdin: tokio::sync::mpsc::Sender<String>,
@@ -3388,7 +3383,7 @@ fn register_json_process(
     save_session_pid(session_id, Some(child_id));
 
     // Notify that process started
-    let _ = app.emit("json-process-started", serde_json::json!({ "session_id": session_id }));
+    publish("json-process-started", serde_json::json!({ "session_id": session_id }));
 
     // Notify WebSocket clients that session started
     broadcast_session_status(session_id, true);
@@ -3398,7 +3393,6 @@ fn register_json_process(
 /// `source` identifies the line when the keeper holds the process.
 #[cfg(not(target_os = "ios"))]
 fn handle_json_line(
-    app: &AppHandle,
     session_id: &str,
     line: String,
     at: i64,
@@ -3424,7 +3418,7 @@ fn handle_json_line(
         broadcast_to_session_subscribers(session_id, &mobile.to_string());
 
         payload["session_id"] = serde_json::json!(session_id);
-        let _ = app.emit(name, payload);
+        publish(name, payload);
         return;
     }
 
@@ -3436,7 +3430,7 @@ fn handle_json_line(
             eprintln!("Failed to parse Claude JSON: {}", &line);
         }
         let data = line + "\n";
-        let _ = app.emit("json-process-output", serde_json::json!({
+        publish("json-process-output", serde_json::json!({
             "session_id": session_id,
             "data": &data
         }));
@@ -3475,7 +3469,7 @@ fn handle_json_line(
     // Save to DB on result messages (conversation turn complete)
     if is_result {
         save_session_messages_to_db(session_id);
-        maybe_generate_session_title(app.clone(), session_id);
+        maybe_generate_session_title(session_id);
         if let Some(text) = serde_json::from_str::<serde_json::Value>(&line)
             .ok()
             .and_then(|v| v.get("result").and_then(|r| r.as_str()).map(|r| r.to_string()))
@@ -3485,7 +3479,7 @@ fn handle_json_line(
     }
 
     // Emit pre-parsed message to Tauri frontend
-    let _ = app.emit("json-process-message", serde_json::json!({
+    publish("json-process-message", serde_json::json!({
         "session_id": session_id,
         "message": parsed
     }));
@@ -3516,13 +3510,13 @@ fn forget_session_messages(session_id: &str) {
 
 /// A session's process has ended: say so, save what it said, and clear up.
 #[cfg(not(target_os = "ios"))]
-fn finish_json_process(app: &AppHandle, session_id: &str, child_id: u32, ended: Result<Option<i32>, String>) {
-    let _ = match ended {
-        Ok(code) => app.emit("json-process-exit", serde_json::json!({
+fn finish_json_process(session_id: &str, child_id: u32, ended: Result<Option<i32>, String>) {
+    match ended {
+        Ok(code) => publish("json-process-exit", serde_json::json!({
             "session_id": session_id,
             "exit_code": code
         })),
-        Err(e) => app.emit("json-process-error", serde_json::json!({
+        Err(e) => publish("json-process-error", serde_json::json!({
             "session_id": session_id,
             "error": format!("Process error: {}", e)
         })),
@@ -4073,7 +4067,7 @@ fn build_title_excerpt(session_id: &str) -> (usize, String) {
 
 /// Decide whether this session is due for a new subtitle and, if so, produce
 /// one on a worker thread. Called from the stream reader on every turn end.
-fn maybe_generate_session_title(app: AppHandle, session_id: &str) {
+fn maybe_generate_session_title(session_id: &str) {
     if !load_app_settings().map(|s| s.ai_titles_enabled).unwrap_or(true) {
         return;
     }
@@ -4133,7 +4127,7 @@ fn maybe_generate_session_title(app: AppHandle, session_id: &str) {
                     eprintln!("[ai-title] failed to save title for {}: {}", session_id, e);
                     return;
                 }
-                let _ = app.emit("session-title-updated", serde_json::json!({
+                publish("session-title-updated", serde_json::json!({
                     "session_id": session_id,
                     "title": title
                 }));
@@ -4393,7 +4387,7 @@ fn emit_menu(app: &AppHandle, id: &str) {
     let target = focused.unwrap_or_else(|| "main".to_string());
     // Broadcast with the target named: JS listeners see every emit regardless
     // of target, and filter on `window` themselves
-    let _ = app.emit("menu-event", serde_json::json!({ "id": id, "window": target }));
+    publish("menu-event", serde_json::json!({ "id": id, "window": target }));
 }
 
 /// Save app settings to config file
@@ -4849,13 +4843,11 @@ async fn api_request_pairing(
 
 
     // Notify desktop app to show the code
-    if let Some(app) = APP_HANDLE.lock().as_ref() {
-        let _ = app.emit("pairing-requested", serde_json::json!({
-            "pairing_id": pairing_id,
-            "code": code,
-            "device_name": device_name,
-        }));
-    }
+    publish("pairing-requested", serde_json::json!({
+        "pairing_id": pairing_id,
+        "code": code,
+        "device_name": device_name,
+    }));
 
     Json(serde_json::json!({
         "pairing_id": pairing_id,
@@ -4933,11 +4925,9 @@ async fn api_pair(
     let _ = save_paired_device(&token, &device);
 
     // Notify desktop
-    if let Some(app) = APP_HANDLE.lock().as_ref() {
-        let _ = app.emit("device-paired", serde_json::json!({
-            "device": device,
-        }));
-    }
+    publish("device-paired", serde_json::json!({
+        "device": device,
+    }));
 
     Json(serde_json::json!({
         "token": token,
@@ -5012,12 +5002,10 @@ async fn api_pin_login(
     let _ = save_paired_device(&token, &device);
 
     // Notify desktop
-    if let Some(app) = APP_HANDLE.lock().as_ref() {
-        let _ = app.emit("device-paired", serde_json::json!({
-            "device": device,
-            "method": "pin"
-        }));
-    }
+    publish("device-paired", serde_json::json!({
+        "device": device,
+        "method": "pin"
+    }));
 
     Json(serde_json::json!({
         "token": token,
@@ -5237,16 +5225,14 @@ async fn api_create_session(
     }
 
     // Notify desktop app about new session
-    if let Some(app) = APP_HANDLE.lock().as_ref() {
-        let _ = app.emit("remote-session-created", serde_json::json!({
-            "session": {
-                "id": session.id,
-                "name": session.name,
-                "agent_type": session.agent_type,
-                "working_dir": session.working_dir,
-            }
-        }));
-    }
+    publish("remote-session-created", serde_json::json!({
+        "session": {
+            "id": session.id,
+            "name": session.name,
+            "agent_type": session.agent_type,
+            "working_dir": session.working_dir,
+        }
+    }));
 
     Json(serde_json::json!({
         "id": session.id,
@@ -5301,16 +5287,6 @@ async fn api_start_session(
         return (StatusCode::NOT_FOUND, "Session not found").into_response();
     };
 
-    // Get AppHandle
-    let app = {
-        let handle = APP_HANDLE.lock();
-        handle.clone()
-    };
-
-    let Some(app) = app else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "App not initialized").into_response();
-    };
-
     // Check if this is a JSON session (claude-json)
     let is_json_session = session.agent_type == "claude-json";
 
@@ -5326,7 +5302,6 @@ async fn api_start_session(
         // Spawn JSON process for chat sessions
         let should_resume = session.claude_session_id.is_some();
         match spawn_json_process(
-            app.clone(),
             session.id.clone(),
             session.command,
             Some(session.working_dir),
@@ -5335,7 +5310,7 @@ async fn api_start_session(
             session.env_vars.clone(),
         ) {
             Ok(()) => {
-                let _ = app.emit("remote-session-started", session.id.clone());
+                publish("remote-session-started", session.id.clone());
                 Json(serde_json::json!({ "status": "started", "session_id": session.id })).into_response()
             }
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
@@ -5344,7 +5319,6 @@ async fn api_start_session(
         // Spawn PTY for terminal sessions (use default terminal size, will be resized on connect)
         let should_resume = session.claude_session_id.is_some();
         match spawn_pty(
-            app.clone(),
             session.id.clone(),
             Some(session.command),
             Some(session.working_dir),
@@ -5356,7 +5330,7 @@ async fn api_start_session(
         ) {
             Ok(()) => {
                 // Notify desktop app that session was started remotely
-                let _ = app.emit("remote-session-started", session.id.clone());
+                publish("remote-session-started", session.id.clone());
                 Json(serde_json::json!({ "status": "started", "session_id": session.id })).into_response()
             }
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
@@ -5456,11 +5430,6 @@ async fn api_webhook_teams(
     let command = self_launched_claude_command();
     let working_dir = std::env::var("AGENT_HUB_WEBHOOK_WORKDIR").unwrap_or_else(|_| "~/dev/pplsi".to_string());
 
-    let app = { APP_HANDLE.lock().clone() };
-    let Some(app) = app else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "App not initialized").into_response();
-    };
-
     // Find or create the persistent Teams Issues session
     let session_id = match load_sessions() {
         Ok(sessions) => sessions.into_iter().find(|s| s.name == TEAMS_SESSION_NAME).map(|s| s.id),
@@ -5495,7 +5464,7 @@ async fn api_webhook_teams(
             if let Err(e) = save_session(session.clone()) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response();
             }
-            let _ = app.emit("remote-session-created", serde_json::json!({
+            publish("remote-session-created", serde_json::json!({
                 "session": {
                     "id": session.id,
                     "name": session.name,
@@ -5510,10 +5479,10 @@ async fn api_webhook_teams(
     // Start the process if not already running
     let is_running = { JSON_BROADCASTERS.lock().contains_key(&session_id) };
     if !is_running {
-        if let Err(e) = spawn_json_process(app.clone(), session_id.clone(), command, Some(working_dir), None, Some(false), None) {
+        if let Err(e) = spawn_json_process(session_id.clone(), command, Some(working_dir), None, Some(false), None) {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response();
         }
-        let _ = app.emit("remote-session-started", session_id.clone());
+        publish("remote-session-started", session_id.clone());
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 
@@ -5740,9 +5709,6 @@ async fn api_interrupt_session(
 
 #[cfg(not(target_os = "ios"))]
 fn fire_job(job: &ScheduledJob) {
-    let app = { APP_HANDLE.lock().clone() };
-    let Some(app) = app else { return; };
-
     let command = self_launched_claude_command();
     let working_dir = std::env::var("AGENT_HUB_WEBHOOK_WORKDIR").unwrap_or_else(|_| "~/dev/pplsi".to_string());
     let session_name = format!("[Scheduled] {}", job.name);
@@ -5779,7 +5745,7 @@ fn fire_job(job: &ScheduledJob) {
                 later: None,
             };
             if save_session(session.clone()).is_err() { return; }
-            let _ = app.emit("remote-session-created", serde_json::json!({
+            publish("remote-session-created", serde_json::json!({
                 "session": { "id": &id, "name": &session_name, "agent_type": "claude-json", "working_dir": &working_dir },
                 "quiet": true
             }));
@@ -5801,11 +5767,11 @@ fn fire_job(job: &ScheduledJob) {
         let _ = kill_json_process(session_id.clone());
         std::thread::sleep(std::time::Duration::from_millis(800));
     }
-    if spawn_json_process(app.clone(), session_id.clone(), command, Some(working_dir), None, Some(false), None).is_err() {
+    if spawn_json_process(session_id.clone(), command, Some(working_dir), None, Some(false), None).is_err() {
         return;
     }
     // The quiet variant: a job must not take over whatever the user is looking at
-    let _ = app.emit("pr-session-started", session_id.clone());
+    publish("pr-session-started", session_id.clone());
     std::thread::sleep(std::time::Duration::from_secs(2));
 
     // Send prompt as stream-json, framed with whatever the last run chose to keep
@@ -5953,7 +5919,7 @@ async fn api_mcp_execute(
         }
         // JS listeners default to "any target", so a targeted emit still
         // reaches every window; the label in the payload is what they filter on
-        let _ = app.emit("mcp-execute", serde_json::json!({
+        publish("mcp-execute", serde_json::json!({
             "request_id": request_id,
             "code": code,
             "window": target_window
@@ -6115,12 +6081,10 @@ async fn handle_ws(socket: WebSocket, session_id: String, token: String) {
 
                         // Emit Tauri event so desktop frontend can see user messages from mobile
                         // Use same event name as process output so frontend handles it consistently
-                        if let Some(app) = APP_HANDLE.lock().as_ref() {
-                            let _ = app.emit("json-process-output", serde_json::json!({
-                                "session_id": session_id_clone.clone(),
-                                "data": text,
-                            }));
-                        }
+                        publish("json-process-output", serde_json::json!({
+                            "session_id": session_id_clone.clone(),
+                            "data": text,
+                        }));
                     }
                     Message::Pong(_) => {
                         // Pong received, connection is alive
@@ -6231,9 +6195,7 @@ async fn handle_ws(socket: WebSocket, session_id: String, token: String) {
     }
 
     // Mobile client disconnected - notify desktop to restore its size
-    if let Some(app) = APP_HANDLE.lock().as_ref() {
-        let _ = app.emit("remote-client-disconnected", session_id);
-    }
+    publish("remote-client-disconnected", session_id);
 }
 
 // iOS stub - WebSocket not supported without PTY
@@ -6567,26 +6529,24 @@ async fn handle_ws_mobile(socket: WebSocket) {
                         // Emit pre-parsed Tauri event so desktop sees mobile messages
                         // Use json-process-message (not json-process-output) so the desktop
                         // handles it correctly even without a trailing newline
-                        if let Some(app) = APP_HANDLE.lock().as_ref() {
-                            if let Ok(parsed) = serde_json::from_str::<ClaudeJsonMessage>(&content_str) {
-                                let _ = app.emit("json-process-message", serde_json::json!({
-                                    "session_id": session_id,
-                                    "message": parsed,
-                                }));
-                            } else if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&content_str) {
-                                // Plain-string content, which ClaudeJsonMessage doesn't model:
-                                // still a message, and the desktop's queue tracking needs it here
-                                let _ = app.emit("json-process-message", serde_json::json!({
-                                    "session_id": session_id,
-                                    "message": raw,
-                                }));
-                            } else {
-                                // Fallback: emit as raw output with trailing newline
-                                let _ = app.emit("json-process-output", serde_json::json!({
-                                    "session_id": session_id,
-                                    "data": content_str.clone() + "\n",
-                                }));
-                            }
+                        if let Ok(parsed) = serde_json::from_str::<ClaudeJsonMessage>(&content_str) {
+                            publish("json-process-message", serde_json::json!({
+                                "session_id": session_id,
+                                "message": parsed,
+                            }));
+                        } else if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&content_str) {
+                            // Plain-string content, which ClaudeJsonMessage doesn't model:
+                            // still a message, and the desktop's queue tracking needs it here
+                            publish("json-process-message", serde_json::json!({
+                                "session_id": session_id,
+                                "message": raw,
+                            }));
+                        } else {
+                            // Fallback: emit as raw output with trailing newline
+                            publish("json-process-output", serde_json::json!({
+                                "session_id": session_id,
+                                "data": content_str.clone() + "\n",
+                            }));
                         }
                     }
 
@@ -6780,11 +6740,9 @@ fn start_web_server() {
             }
 
             // Notify the app about the bound port
-            if let Some(app) = APP_HANDLE.lock().as_ref() {
-                let _ = app.emit("web-server-started", serde_json::json!({
-                    "port": bound_port
-                }));
-            }
+            publish("web-server-started", serde_json::json!({
+                "port": bound_port
+            }));
 
             println!("Web server listening on http://0.0.0.0:{}", bound_port);
             axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
@@ -6890,11 +6848,9 @@ fn start_web_server() {
             }
 
             // Notify the app about the bound port
-            if let Some(app) = APP_HANDLE.lock().as_ref() {
-                let _ = app.emit("web-server-started", serde_json::json!({
-                    "port": bound_port
-                }));
-            }
+            publish("web-server-started", serde_json::json!({
+                "port": bound_port
+            }));
 
             println!("Web server listening on http://0.0.0.0:{}", bound_port);
             axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
@@ -6986,10 +6942,14 @@ fn setup_app(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let mut handle = APP_HANDLE.lock();
         *handle = Some(app.handle().clone());
     }
+    let handle = app.handle().clone();
+    events::set_sink(move |name, payload| {
+        let _ = handle.emit(name, payload);
+    });
 
     // Pick up sessions that kept running while the app was away. Before
     // anything can start a session or show one.
-    kept::adopt(app.handle());
+    kept::adopt();
 
     // Start web server for remote access
     start_web_server();
@@ -7045,6 +7005,10 @@ fn setup_app(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let mut handle = APP_HANDLE.lock();
         *handle = Some(app.handle().clone());
     }
+    let handle = app.handle().clone();
+    events::set_sink(move |name, payload| {
+        let _ = handle.emit(name, payload);
+    });
 
     // Start web server for remote access
     start_web_server();
@@ -7171,7 +7135,7 @@ pub fn run() {
                 } else if let Some(session_id) = label.strip_prefix(POPOUT_LABEL_PREFIX) {
                     if !EXITING.load(std::sync::atomic::Ordering::Relaxed) {
                         forget_popout(session_id);
-                        let _ = window.app_handle().emit("popout-closed", session_id);
+                        publish("popout-closed", session_id);
                     }
                 }
             }

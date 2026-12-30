@@ -62,7 +62,7 @@ fn current_client() -> Option<Arc<Client>> {
     CLIENT.lock().clone().filter(|c| !c.is_gone())
 }
 
-fn client_or_start(app: &AppHandle) -> Result<Arc<Client>, String> {
+fn client_or_start() -> Result<Arc<Client>, String> {
     // Not the CLIENT lock: sending to a session must not wait for this
     let mut last_failure = STARTING.lock();
     if let Some(client) = current_client() {
@@ -77,7 +77,7 @@ fn client_or_start(app: &AppHandle) -> Result<Arc<Client>, String> {
     *last_failure = None;
     *CLIENT.lock() = Some(client.clone());
     // Normally none: startup picks up whatever a keeper already had
-    pick_up(app, &client, found, None);
+    pick_up(&client, found, None);
     Ok(client)
 }
 
@@ -174,9 +174,7 @@ pub fn settle_queued(session_id: &str, uuid: &str, state: &str) {
     if let Some(message) = take_by_uuid(&LEFT_QUEUED, session_id, uuid).filter(|_| state != "cancelled") {
         let shown = as_typed(&message);
         append_session_message(session_id, shown.clone());
-        if let Some(app) = APP_HANDLE.lock().as_ref() {
-            let _ = app.emit("json-process-message", json!({ "session_id": session_id, "message": shown }));
-        }
+        publish("json-process-message", json!({ "session_id": session_id, "message": shown }));
         // The keeper is about to be told it is dealt with
         persist_session_messages(session_id);
     }
@@ -249,12 +247,12 @@ pub fn json_session_state(session_id: String, take_queued: bool) -> Value {
 
 /// Whether to start a chat session through the keeper: the setting is on and
 /// one can be reached. An error means not to start it at all.
-pub fn available(app: &AppHandle) -> Result<bool, String> {
+pub fn available() -> Result<bool, String> {
     refuse_start()?;
     if !load_app_settings().map(|s| s.keep_sessions_enabled).unwrap_or(true) {
         return Ok(false);
     }
-    if let Err(e) = client_or_start(app) {
+    if let Err(e) = client_or_start() {
         eprintln!("[keeper] {}; this session will stop with the app", e);
         refuse_start()?;
         return Ok(false);
@@ -265,14 +263,13 @@ pub fn available(app: &AppHandle) -> Result<bool, String> {
 /// Start `program` through the keeper, with our environment plus `env`
 /// (None removes a variable).
 pub fn spawn(
-    app: AppHandle,
     session_id: &str,
     program: String,
     args: Vec<String>,
     cwd: String,
     env: &[(String, Option<String>)],
 ) -> Result<(), String> {
-    let client = client_or_start(&app)?;
+    let client = client_or_start()?;
     let mut full: HashMap<String, String> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
@@ -294,13 +291,12 @@ pub fn spawn(
     // Whatever its previous process still had queued went with that one
     report_left_queued(session_id);
     QUEUED.lock().remove(session_id);
-    follow(app, client, session_id.to_string(), key, pid, events, None);
+    follow(client, session_id.to_string(), key, pid, events, None);
     Ok(())
 }
 
 /// Register the process and handle its output on a thread of its own.
 fn follow(
-    app: AppHandle,
     client: Arc<Client>,
     session_id: String,
     key: String,
@@ -322,7 +318,7 @@ fn follow(
     RUN_OF.lock().insert(session_id.clone(), key.clone());
     NOTES.lock().remove(&session_id);
     let (broadcaster, _) = broadcast::channel::<String>(256);
-    register_json_process(&app, &session_id, pid, stdin_tx, broadcaster.clone(), true);
+    register_json_process(&session_id, pid, stdin_tx, broadcaster.clone(), true);
 
     std::thread::spawn(move || {
         let mut caught_up = caught_up;
@@ -330,7 +326,7 @@ fn follow(
             let code = match event {
                 Event::Line { seq, ts, err, data } => {
                     let source = Source { key: key.clone(), seq };
-                    handle_json_line(&app, &session_id, data, ts, err, &broadcaster, Some(&source));
+                    handle_json_line(&session_id, data, ts, err, &broadcaster, Some(&source));
                     note_handled(&session_id, &source);
                     if !err {
                         update_note(&session_id);
@@ -343,7 +339,7 @@ fn follow(
                 }
                 Event::Exit(code) => code,
                 Event::Replaced => {
-                    let_go(&app, &session_id, pid, &key);
+                    let_go(&session_id, pid, &key);
                     break;
                 }
                 Event::Lost => {
@@ -360,7 +356,7 @@ fn follow(
                     QUEUED.lock().remove(&session_id);
                 }
             }
-            finish_json_process(&app, &session_id, pid, Ok(code));
+            finish_json_process(&session_id, pid, Ok(code));
             client.forget(&key);
             PROGRESS.lock().remove(&key);
             let _ = DB_CONNECTION.lock().execute("DELETE FROM kept_runs WHERE run_key = ?1", [&key]);
@@ -371,7 +367,7 @@ fn follow(
 
 /// Another copy of the app has this session now. Save nothing more: what isn't
 /// saved yet is replayed to that copy, which saves it.
-fn let_go(app: &AppHandle, session_id: &str, pid: u32, key: &str) {
+fn let_go(session_id: &str, pid: u32, key: &str) {
     PROGRESS.lock().remove(key);
     if !owns_session_slot(session_id, pid) {
         return;
@@ -382,11 +378,11 @@ fn let_go(app: &AppHandle, session_id: &str, pid: u32, key: &str) {
     forget_session_messages(session_id);
     JSON_PROCESSES.lock().remove(session_id);
     JSON_BROADCASTERS.lock().remove(session_id);
-    let _ = app.emit("json-process-error", json!({
+    publish("json-process-error", json!({
         "session_id": session_id,
         "error": "Another copy of Agent Hub took over this session",
     }));
-    let _ = app.emit("json-process-exit", json!({ "session_id": session_id, "exit_code": null }));
+    publish("json-process-exit", json!({ "session_id": session_id, "exit_code": null }));
     broadcast_session_status(session_id, false);
 }
 
@@ -405,7 +401,7 @@ fn report_left_queued(session_id: &str) {
 /// Pick up the sessions an earlier run of the app left with the keeper. Blocks
 /// until their missed output is handled and saved, so the window that loads
 /// next finds complete histories.
-pub fn adopt(app: &AppHandle) {
+pub fn adopt() {
     let mut tries = 0;
     let (client, found) = loop {
         match Client::connect(&data_dir()) {
@@ -425,7 +421,7 @@ pub fn adopt(app: &AppHandle) {
     };
     *CLIENT.lock() = Some(client.clone());
     let (caught_tx, caught) = mpsc::channel::<()>();
-    let sessions = pick_up(app, &client, found, Some(caught_tx));
+    let sessions = pick_up(&client, found, Some(caught_tx));
 
     // Every run holds a sender until it has caught up, so this ends when all have
     let until = Instant::now() + CATCH_UP;
@@ -441,7 +437,7 @@ pub fn adopt(app: &AppHandle) {
 }
 
 /// Follow the runs a keeper already had. Returns their sessions.
-fn pick_up(app: &AppHandle, client: &Arc<Client>, mut found: Vec<Found>, caught_up: Option<mpsc::Sender<()>>) -> Vec<String> {
+fn pick_up(client: &Arc<Client>, mut found: Vec<Found>, caught_up: Option<mpsc::Sender<()>>) -> Vec<String> {
     // None if it can't be read: better to keep a session too many
     let known: Option<HashSet<String>> = {
         let conn = DB_CONNECTION.lock();
@@ -476,7 +472,7 @@ fn pick_up(app: &AppHandle, client: &Arc<Client>, mut found: Vec<Found>, caught_
             LEFT_QUEUED.lock().insert(session_id.clone(), queued);
         }
         let events = client.attach(&key, after);
-        follow_adopted(app, &client, &session_id, &key, pid, events, caught_up.clone(), note["busy"] == true);
+        follow_adopted(&client, &session_id, &key, pid, events, caught_up.clone(), note["busy"] == true);
         sessions.push(session_id);
         keys.push(key);
     }
@@ -496,7 +492,6 @@ fn pick_up(app: &AppHandle, client: &Arc<Client>, mut found: Vec<Found>, caught_
 
 #[allow(clippy::too_many_arguments)]
 fn follow_adopted(
-    app: &AppHandle,
     client: &Arc<Client>,
     session_id: &str,
     key: &str,
@@ -508,7 +503,7 @@ fn follow_adopted(
     // Hold the output back until the turn state from before is in place:
     // registering clears it, and the missed lines may change it again
     let (gate_tx, gate) = mpsc::channel::<Event>();
-    follow(app.clone(), client.clone(), session_id.to_string(), key.to_string(), pid, gate, caught_up);
+    follow(client.clone(), session_id.to_string(), key.to_string(), pid, gate, caught_up);
     TURN_STATE.lock().entry(session_id.to_string()).or_default().busy = busy;
     std::thread::spawn(move || {
         for event in events {

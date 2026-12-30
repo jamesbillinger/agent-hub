@@ -380,9 +380,7 @@ pub fn on_turn_result(session_id: &str, result_text: &str) {
 }
 
 fn notify_changed() {
-    if let Some(app) = APP_HANDLE.lock().clone() {
-        let _ = app.emit("pr-reviews-changed", ());
-    }
+    publish("pr-reviews-changed", ());
 }
 
 // ---------------------------------------------------------------------------
@@ -691,20 +689,18 @@ fn ensure_session(pr: &PrReview, worktree: &Path) -> Result<(String, bool), Stri
         later: None,
     };
     save_session(session.clone())?;
-    if let Some(app) = APP_HANDLE.lock().clone() {
-        let _ = app.emit(
-            "remote-session-created",
-            serde_json::json!({
-                "session": {
-                    "id": session.id,
-                    "name": session.name,
-                    "agent_type": session.agent_type,
-                    "working_dir": session.working_dir,
-                },
-                "quiet": true,
-            }),
-        );
-    }
+    publish(
+        "remote-session-created",
+        serde_json::json!({
+            "session": {
+                "id": session.id,
+                "name": session.name,
+                "agent_type": session.agent_type,
+                "working_dir": session.working_dir,
+            },
+            "quiet": true,
+        }),
+    );
     Ok((id, true))
 }
 
@@ -718,7 +714,6 @@ fn ensure_running(cfg: &PrReviewConfig, pr: &PrReview, session_id: &str, worktre
     if is_running(session_id) {
         return Ok(());
     }
-    let app = APP_HANDLE.lock().clone().ok_or("App not initialized")?;
     let session = load_sessions()?
         .into_iter()
         .find(|s| s.id == session_id)
@@ -726,7 +721,6 @@ fn ensure_running(cfg: &PrReviewConfig, pr: &PrReview, session_id: &str, worktre
     let env = token_for(cfg, &pr.repo).map(|t| serde_json::json!({ "GH_TOKEN": t }).to_string());
     let resume = session.claude_session_id.is_some();
     spawn_json_process(
-        app.clone(),
         session_id.to_string(),
         session.command,
         Some(worktree.to_string_lossy().to_string()),
@@ -734,7 +728,7 @@ fn ensure_running(cfg: &PrReviewConfig, pr: &PrReview, session_id: &str, worktre
         Some(resume),
         env,
     )?;
-    let _ = app.emit("pr-session-started", session_id);
+    publish("pr-session-started", session_id);
     // Same settle time the Teams webhook gives a fresh process before writing
     std::thread::sleep(std::time::Duration::from_secs(2));
     Ok(())
@@ -878,9 +872,7 @@ fn on_push(cfg: &PrReviewConfig, mut pr: PrReview, new_sha: &str) -> Result<PrRe
 fn teardown(cfg: &PrReviewConfig, mut pr: PrReview, state: &str) -> Result<PrReview, String> {
     if let Some(session_id) = pr.session_id.take() {
         // The main window owns closing a session (recently-closed, UI teardown)
-        if let Some(app) = APP_HANDLE.lock().clone() {
-            let _ = app.emit("pr-session-close", serde_json::json!({ "session_id": session_id }));
-        }
+        publish("pr-session-close", serde_json::json!({ "session_id": session_id }));
     }
     if let Some(path) = pr.worktree_path.take() {
         let (cfg, repo, n) = (cfg.clone(), pr.repo.clone(), pr.number);
