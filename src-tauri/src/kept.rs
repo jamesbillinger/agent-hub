@@ -154,6 +154,18 @@ pub fn track_queued(session_id: &str, data: &str) {
     let Ok(message) = serde_json::from_str::<Value>(data) else { return };
     if message["type"] == "user" && message["uuid"].is_string() {
         QUEUED.lock().entry(session_id.to_string()).or_default().push(message);
+        publish("session-queue", json!({ "session_id": session_id }));
+    }
+}
+
+/// What the CLI hasn't taken in yet, as typed.
+pub fn queued(session_id: &str) -> Vec<Value> {
+    QUEUED.lock().get(session_id).into_iter().flatten().map(as_typed).collect()
+}
+
+pub fn forget_queue(session_id: &str) {
+    if QUEUED.lock().remove(session_id).is_some_and(|q| !q.is_empty()) {
+        publish("session-queue", json!({ "session_id": session_id }));
     }
 }
 
@@ -179,12 +191,13 @@ pub fn settle_queued(session_id: &str, uuid: &str, state: &str) {
     }
     if ours {
         update_note(session_id);
+        publish("session-queue", json!({ "session_id": session_id }));
     }
 }
 
 /// A message as sent to the CLI, in the form the app shows and saves for
 /// something typed here.
-fn as_typed(sent: &Value) -> Value {
+pub fn as_typed(sent: &Value) -> Value {
     let content = &sent["message"]["content"];
     let (mut text, mut images) = (Vec::new(), Vec::new());
     if let Some(s) = content.as_str() {
@@ -503,7 +516,7 @@ fn follow_adopted(
     // registering clears it, and the missed lines may change it again
     let (gate_tx, gate) = mpsc::channel::<Event>();
     follow(client.clone(), session_id.to_string(), key.to_string(), pid, gate, caught_up);
-    TURN_STATE.lock().entry(session_id.to_string()).or_default().busy = busy;
+    set_busy(session_id, busy);
     std::thread::spawn(move || {
         for event in events {
             if gate_tx.send(event).is_err() {

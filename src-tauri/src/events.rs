@@ -1,8 +1,7 @@
 //! The one way the backend tells the windows something happened.
 //!
-//! Backend code calls `publish` and doesn't know who is listening. The app
-//! passes events to its windows today; with the backend split out (see
-//! docs/backend-split-plan.md) they go to every connected UI instead.
+//! Backend code calls `publish` and doesn't know who is listening: the app's
+//! windows get everything, and client_api.rs passes on what devices need.
 
 use once_cell::sync::OnceCell;
 use serde::Serialize;
@@ -20,7 +19,10 @@ pub fn set_sink(sink: impl Fn(&str, Value) + Send + Sync + 'static) {
 pub fn publish(name: &str, payload: impl Serialize) {
     let Some(sink) = SINK.get() else { return };
     match serde_json::to_value(payload) {
-        Ok(payload) => sink(name, payload),
+        Ok(payload) => {
+            crate::client_api::on_event(name, &payload);
+            sink(name, payload)
+        }
         Err(e) => eprintln!("[events] {}: {}", name, e),
     }
 }

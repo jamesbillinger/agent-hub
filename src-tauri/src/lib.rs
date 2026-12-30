@@ -44,6 +44,12 @@ use tower_http::services::ServeDir;
 #[cfg(not(target_os = "ios"))]
 mod mcp;
 
+// Conversations as people read them, and the API native apps get them over
+#[cfg(not(target_os = "ios"))]
+mod client_api;
+#[cfg(not(target_os = "ios"))]
+mod transcript;
+
 // Changing, closing and recovering sessions
 #[cfg(not(target_os = "ios"))]
 mod lifecycle;
@@ -183,6 +189,14 @@ struct TurnState {
 #[cfg(not(target_os = "ios"))]
 static TURN_STATE: Lazy<Mutex<HashMap<String, TurnState>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(not(target_os = "ios"))]
+fn set_busy(session_id: &str, busy: bool) {
+    let was = std::mem::replace(&mut TURN_STATE.lock().entry(session_id.to_string()).or_default().busy, busy);
+    if was != busy {
+        publish("session-busy", serde_json::json!({ "session_id": session_id, "busy": busy }));
+    }
+}
 
 /// Messages sent from mobile web while a turn was running, by session then
 /// message uuid. The CLI queues them; they are persisted only once it reports
@@ -580,6 +594,7 @@ fn append_session_message_from(session_id: &str, message: serde_json::Value, sou
     ensure_session_messages_loaded(session_id);
     {
         let mut messages = SESSION_MESSAGES.lock();
+        client_api::appended(session_id, &message);
         messages.entry(session_id.to_string()).or_default().push(message);
         if let Some(source) = source {
             kept::note_handled(session_id, source);
@@ -1902,6 +1917,8 @@ fn set_session_later(session_id: String, later: Option<String>) -> Result<(), St
         params![later, session_id],
     )
     .map_err(|e| e.to_string())?;
+    drop(conn);
+    publish("sessions-changed", ());
     Ok(())
 }
 
@@ -2206,6 +2223,8 @@ fn save_folder(folder: FolderData) -> Result<(), String> {
         params![folder.id, folder.name, folder.sort_order, folder.collapsed as i32],
     )
     .map_err(|e| e.to_string())?;
+    drop(conn);
+    publish("sessions-changed", ());
     Ok(())
 }
 
@@ -2221,6 +2240,8 @@ fn delete_folder(folder_id: String) -> Result<(), String> {
     // Delete the folder
     conn.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])
         .map_err(|e| e.to_string())?;
+    drop(conn);
+    publish("sessions-changed", ());
     Ok(())
 }
 
@@ -2234,6 +2255,8 @@ fn update_folder_orders(folder_orders: Vec<(String, i32)>) -> Result<(), String>
         )
         .map_err(|e| e.to_string())?;
     }
+    drop(conn);
+    publish("sessions-changed", ());
     Ok(())
 }
 
@@ -2245,6 +2268,8 @@ fn toggle_folder_collapsed(folder_id: String, collapsed: bool) -> Result<(), Str
         params![collapsed as i32, folder_id],
     )
     .map_err(|e| e.to_string())?;
+    drop(conn);
+    publish("sessions-changed", ());
     Ok(())
 }
 
@@ -3388,7 +3413,7 @@ fn register_json_process(
     JSON_BROADCASTERS.lock().insert(session_id.to_string(), broadcaster);
 
     // A fresh process has no turn in flight, whatever the last one left
-    TURN_STATE.lock().entry(session_id.to_string()).or_default().busy = false;
+    set_busy(session_id, false);
 
     // Save the PID to database for crash recovery
     save_session_pid(session_id, Some(child_id));
@@ -3459,18 +3484,14 @@ fn handle_json_line(
         // Detect processing state changes
         match parsed.msg_type.as_str() {
             "assistant" => {
-                TURN_STATE.lock().entry(session_id.to_string()).or_default().busy = true;
+                set_busy(session_id, true);
                 broadcast_processing_status(session_id, true);
                 record_cache_state_from_line(session_id, &line);
             }
             "result" => {
                 is_result = true;
-                {
-                    let mut turns = TURN_STATE.lock();
-                    let t = turns.entry(session_id.to_string()).or_default();
-                    t.results += 1;
-                    t.busy = false;
-                }
+                TURN_STATE.lock().entry(session_id.to_string()).or_default().results += 1;
+                set_busy(session_id, false);
                 broadcast_processing_status(session_id, false);
             }
             _ => {}
@@ -3490,6 +3511,7 @@ fn handle_json_line(
             .and_then(|v| v.get("result").and_then(|r| r.as_str()).map(|r| r.to_string()))
         {
             pr_review::on_turn_result(session_id, &text);
+            client_api::turn_ended(session_id, &text, parsed.is_error == Some(true));
         }
     }
 
@@ -3571,6 +3593,7 @@ fn finish_json_process(session_id: &str, child_id: u32, ended: Result<Option<i32
     forget_session_messages(session_id);
     // The CLI's queue died with it: never delivered, never persisted
     PENDING_DELIVERY.lock().remove(session_id);
+    kept::forget_queue(session_id);
     // Clear the PID from database
     save_session_pid(session_id, None);
     // Notify WebSocket clients that session stopped
@@ -3586,13 +3609,11 @@ fn write_to_process(session_id: String, data: String) -> Result<(), String> {
         process.stdin.try_send(data.clone())
             .map_err(|e| format!("Failed to send to stdin: {}", e))?;
         lifecycle::wrote(&session_id, &data);
-        if process.kept {
-            kept::track_queued(&session_id, &data);
-        }
+        kept::track_queued(&session_id, &data);
         // A user message starts (or queues into) a turn; mark it busy now so
         // an interrupt before the first assistant line still gets its fallback
         if data.contains("\"type\":\"user\"") {
-            TURN_STATE.lock().entry(session_id.clone()).or_default().busy = true;
+            set_busy(&session_id, true);
         }
         if process.kept {
             kept::update_note(&session_id);
@@ -6687,7 +6708,9 @@ fn start_web_server() {
                 // Authenticates with the X-Hub-Signature-256 HMAC (pr-reviews.json secret)
                 .route("/api/webhook/github", axum::routing::post(pr_review::api_webhook_github))
                 // Authenticates in-band: the client's first frame must be `auth`
-                .route("/api/ws/mobile", get(ws_mobile_handler));
+                .route("/api/ws/mobile", get(ws_mobile_handler))
+                // Native apps: signs in the same way
+                .route("/api/ws/client", get(client_api::ws_handler));
 
             // Executes arbitrary JS in the desktop webview. Same-machine callers
             // only, and they must hold the local token.
