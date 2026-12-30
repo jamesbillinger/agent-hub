@@ -3261,7 +3261,7 @@ fn spawn_json_process(
         env.push((key.clone(), set.then(|| shellexpand::tilde(value).to_string())));
     }
 
-    if kept::available() {
+    if kept::available(&app).map_err(|e| json_spawn_failed(&app, &session_id, e))? {
         return kept::spawn(app.clone(), &session_id, shell, args, work_dir, &env)
             .map_err(|e| json_spawn_failed(&app, &session_id, format!("Failed to spawn process: {}", e)));
     }
@@ -3502,6 +3502,18 @@ fn handle_json_line(
     let _ = broadcaster.send(line + "\n");
 }
 
+/// Clear a session's in-memory messages, saved or not.
+#[cfg(not(target_os = "ios"))]
+fn forget_session_messages(session_id: &str) {
+    {
+        let mut saved = SESSION_MESSAGES_SAVED.lock();
+        SESSION_MESSAGES_DIRTY.lock().remove(session_id);
+        saved.remove(session_id);
+        SESSION_MESSAGES.lock().remove(session_id);
+    }
+    SESSION_MESSAGES_LOADED.lock().remove(session_id);
+}
+
 /// A session's process has ended: say so, save what it said, and clear up.
 #[cfg(not(target_os = "ios"))]
 fn finish_json_process(app: &AppHandle, session_id: &str, child_id: u32, ended: Result<Option<i32>, String>) {
@@ -3536,14 +3548,8 @@ fn finish_json_process(app: &AppHandle, session_id: &str, child_id: u32, ended: 
     // Clean up
     JSON_PROCESSES.lock().remove(session_id);
     JSON_BROADCASTERS.lock().remove(session_id);
-    // Clear in-memory message buffer (already saved to DB)
-    {
-        let mut saved = SESSION_MESSAGES_SAVED.lock();
-        saved.remove(session_id);
-        let mut messages = SESSION_MESSAGES.lock();
-        messages.remove(session_id);
-    }
-    SESSION_MESSAGES_LOADED.lock().remove(session_id);
+    // Already saved to DB
+    forget_session_messages(session_id);
     // The CLI's queue died with it: never delivered, never persisted
     PENDING_DELIVERY.lock().remove(session_id);
     // Clear the PID from database

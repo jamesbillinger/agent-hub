@@ -73,6 +73,8 @@ struct Run {
     exited: Option<Option<i32>>,
     /// Send output to the connected app as it arrives
     attached: bool,
+    /// Nobody wants it any more: gone from the list as soon as it has ended
+    forgotten: bool,
     stdin: mpsc::Sender<String>,
 }
 
@@ -118,7 +120,12 @@ fn serve(dir: &Path) -> i32 {
         for fd in 3..libc::getdtablesize().min(65536) {
             libc::close(fd);
         }
-        libc::umask(0o077);
+        // Apps opened from Finder may have 256 files open; each session needs three
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < 8192 {
+            limit.rlim_cur = limit.rlim_max.min(8192);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
     }
     let _ = std::env::set_current_dir("/");
 
@@ -137,7 +144,12 @@ fn serve(dir: &Path) -> i32 {
 
     let path = socket_path(dir);
     let _ = std::fs::remove_file(&path);
-    let Ok(listener) = UnixListener::bind(&path) else { return 1 };
+    // Ours alone from the start. Put back at once: sessions inherit it, and it
+    // decides who can read the files they create.
+    let umask = unsafe { libc::umask(0o077) };
+    let listener = UnixListener::bind(&path);
+    unsafe { libc::umask(umask) };
+    let Ok(listener) = listener else { return 1 };
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
 
     let keeper = Arc::new(Keeper::new(MAX_BUFFERED, path.clone()));
@@ -197,6 +209,7 @@ impl Keeper {
             let runs: Vec<Value> = state
                 .runs
                 .iter()
+                .filter(|(_, r)| !r.forgotten)
                 .map(|(key, r)| {
                     json!({ "key": key, "pid": r.pid, "meta": r.meta, "note": r.note,
                             "last_seq": r.last_seq, "exited": r.exited.is_some() })
@@ -235,9 +248,8 @@ impl Keeper {
             state.alone_since = Some(Instant::now());
         }
         drop(state);
-        if !shutdown {
-            let _ = writer.join();
-        }
+        // Everything we had to say reaches the app first
+        let _ = writer.join();
         shutdown
     }
 
@@ -295,7 +307,19 @@ impl Keeper {
                 });
             }
             "forget" => {
-                self.state.lock().runs.remove(&key);
+                let mut state = self.state.lock();
+                if let Some(run) = state.runs.get_mut(&key) {
+                    if run.exited.is_some() {
+                        state.runs.remove(&key);
+                    } else {
+                        // Still ours to stop
+                        run.forgotten = true;
+                        run.attached = false;
+                        run.lines.clear();
+                        run.buffered = 0;
+                    }
+                }
+                drop(state);
                 self.drained.notify_all();
             }
             _ => {}
@@ -334,6 +358,7 @@ impl Keeper {
                 last_seq: 0,
                 exited: None,
                 attached: true,
+                forgotten: false,
                 stdin: stdin_tx,
             },
         );
@@ -366,7 +391,9 @@ impl Keeper {
             let mut state = keeper.state.lock();
             let Some(run) = state.runs.get_mut(&key) else { return };
             run.exited = Some(code);
-            if run.attached {
+            if run.forgotten {
+                state.runs.remove(&key);
+            } else if run.attached {
                 state.send(frame(json!({ "ev": "exit", "key": key, "code": code })));
             }
         });
@@ -408,7 +435,7 @@ impl Keeper {
         }
         let Some(run) = state.runs.get_mut(key) else { return false };
         // A line from something that outlived the process itself
-        if run.exited.is_some() {
+        if run.exited.is_some() || run.forgotten {
             return false;
         }
         run.last_seq += 1;
@@ -438,13 +465,17 @@ impl Keeper {
         for pid in live(&self.state.lock()) {
             unsafe { libc::kill(pid as i32, libc::SIGTERM) };
         }
-        let until = Instant::now() + KILL_GRACE;
-        while Instant::now() < until && !live(&self.state.lock()).is_empty() {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let wait = || {
+            let until = Instant::now() + KILL_GRACE;
+            while Instant::now() < until && !live(&self.state.lock()).is_empty() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait();
         for pid in live(&self.state.lock()) {
             unsafe { libc::kill(pid as i32, libc::SIGKILL) };
         }
+        wait();
     }
 }
 
@@ -452,6 +483,11 @@ fn frame(value: Value) -> String {
     let mut text = value.to_string();
     text.push('\n');
     text
+}
+
+/// No keeper is running, as opposed to one that can't be talked to.
+pub fn nobody_there(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)
 }
 
 fn same_user(stream: &UnixStream) -> bool {
@@ -469,6 +505,8 @@ pub enum Event {
     Exit(Option<i32>),
     /// The keeper is gone, and the process with it
     Lost,
+    /// Another copy of the app has it now; it is still running
+    Replaced,
 }
 
 /// A run the keeper already had when we connected.
@@ -495,6 +533,7 @@ pub struct Client {
     replies: Mutex<HashMap<u64, mpsc::Sender<Result<u32, String>>>>,
     next_req: AtomicU64,
     gone: AtomicBool,
+    replaced: AtomicBool,
 }
 
 impl Client {
@@ -534,6 +573,7 @@ impl Client {
             replies: Default::default(),
             next_req: AtomicU64::new(1),
             gone: AtomicBool::new(false),
+            replaced: AtomicBool::new(false),
         });
         let reading = client.clone();
         std::thread::spawn(move || reading.read_frames(reader));
@@ -542,8 +582,10 @@ impl Client {
 
     /// Connect, starting a keeper first if there is none.
     pub fn connect_or_start(dir: &Path) -> Result<(Arc<Client>, Vec<Found>), String> {
-        if let Ok(connected) = Self::connect(dir) {
-            return Ok(connected);
+        match Self::connect(dir) {
+            Ok(connected) => return Ok(connected),
+            Err(e) if !nobody_there(&e) => return Err(format!("the keeper isn't answering: {}", e)),
+            Err(_) => {}
         }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut child = Command::new(exe)
@@ -554,22 +596,24 @@ impl Client {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("couldn't start the keeper: {}", e))?;
-        // Reap it if it ends while we're still here
+        // Reaps it too, if it ends while we're still here
+        let failed = Arc::new(AtomicBool::new(false));
+        let watching = failed.clone();
         std::thread::spawn(move || {
-            let _ = child.wait();
+            let ok = child.wait().is_ok_and(|s| s.success());
+            watching.store(!ok, Ordering::SeqCst);
         });
         let give_up = Instant::now() + Duration::from_secs(6);
         loop {
             match Self::connect(dir) {
                 Ok(connected) => return Ok(connected),
-                Err(e) if Instant::now() > give_up => return Err(format!("couldn't reach the keeper: {}", e)),
+                Err(e) if Instant::now() > give_up || failed.load(Ordering::SeqCst) => return Err(format!("couldn't reach the keeper: {}", e)),
                 Err(_) => std::thread::sleep(Duration::from_millis(30)),
             }
         }
     }
 
     fn read_frames(&self, reader: BufReader<UnixStream>) {
-        let mut replaced = false;
         for line in reader.lines() {
             let Ok(line) = line else { break };
             let Ok(mut msg) = serde_json::from_str::<Value>(&line) else { continue };
@@ -582,7 +626,9 @@ impl Client {
                 }
                 continue;
             }
-            replaced |= msg["ev"] == "replaced";
+            if msg["ev"] == "replaced" {
+                self.replaced.store(true, Ordering::SeqCst);
+            }
             let event = match msg["ev"].as_str() {
                 Some("line") => Event::Line {
                     seq: msg["seq"].as_u64().unwrap_or(0),
@@ -604,11 +650,12 @@ impl Client {
         self.gone.store(true, Ordering::SeqCst);
         self.replies.lock().clear();
         for (_, tx) in self.runs.lock().drain() {
-            // Replaced: another app has these now, and they are still running
-            if !replaced {
-                let _ = tx.send(Event::Lost);
-            }
+            let _ = tx.send(if self.is_replaced() { Event::Replaced } else { Event::Lost });
         }
+    }
+
+    pub fn is_replaced(&self) -> bool {
+        self.replaced.load(Ordering::SeqCst)
     }
 
     pub fn is_gone(&self) -> bool {
@@ -728,7 +775,7 @@ mod tests {
             Event::Line { seq, data, .. } => (seq, data),
             Event::Exit(c) => panic!("exit {:?} instead of a line", c),
             Event::CaughtUp => panic!("caught up instead of a line"),
-            Event::Lost => panic!("lost instead of a line"),
+            Event::Lost | Event::Replaced => panic!("cut off instead of a line"),
         }
     }
 
@@ -752,7 +799,8 @@ mod tests {
         assert_eq!((found.len(), found[0].pid, &found[0].note), (1, pid, &json!({ "busy": true })));
         assert_eq!(found[0].meta["session_id"], "s");
         // The first app must not take this for its process dying
-        assert!(rx.recv_timeout(Duration::from_secs(5)).is_err() && first.is_gone());
+        assert!(matches!(next(&rx), Event::Replaced));
+        assert!(first.is_replaced());
 
         let rx = second.attach("k", 2);
         assert_eq!((line(&rx).0, line(&rx).0, line(&rx).0), (3, 4, 5));
@@ -823,6 +871,12 @@ mod tests {
         line(&rx);
         client.kill("stubborn");
         assert!(matches!(next(&rx), Event::Exit(None)));
+        let (pid, rx) = client.spawn(sh("unwanted", "trap '' TERM; echo up; while :; do sleep 0.1; done")).unwrap();
+        line(&rx);
+        client.kill("unwanted");
+        client.forget("unwanted");
+        std::thread::sleep(KILL_GRACE * 2);
+        assert_ne!(unsafe { libc::kill(pid as i32, 0) }, 0, "forgotten before it was stopped");
 
         let (pid, rx) = client.spawn(sh("quit", "trap '' TERM; echo up; while :; do sleep 0.1; done")).unwrap();
         line(&rx);
