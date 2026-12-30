@@ -16,7 +16,8 @@ That's it! The GitHub Actions workflow will build, sign, notarize, and create th
 - `src-tauri/` - Rust backend (Tauri app)
 - `src/` - Frontend TypeScript/HTML (desktop UI)
 - `mobile-web/` - React app for mobile web interface (Vite + TypeScript + Tailwind)
-- `mobile/` - Expo React Native app (native iOS/Android)
+- `ios/` - Native iPhone app (SwiftUI), meant to replace the two below
+- `mobile/` - Old Expo React Native app, unused
 - `.github/workflows/release.yml` - Release workflow (triggers on `v*` tags)
 
 ## Web Server Ports
@@ -179,6 +180,42 @@ before the web server or the window can start anything.
   Terminal (PTY) sessions always run under the app.
 - In dev, Ctrl-C or a rebuild leaves the keeper and its sessions running, on the
   old code. To test a change to `keeper.rs`, quit the dev app from its menu first.
+
+## Backend and Windows
+
+The backend owns sessions; windows show them. With no window open everything
+still works.
+
+- `events.rs`: all backend events go through `publish(name, payload)`. It
+  reaches every window and `client_api::on_event`, in the caller's thread: don't
+  call it holding a lock that `on_event` takes.
+- `lifecycle.rs`: `update_session` changes only the fields given and publishes
+  `session-updated`; `close_session` publishes `session-closed`. It also records
+  the conversation id and recovers from a failed start (retry, or start fresh
+  when the conversation is gone). Don't put that logic back in the window.
+- In `src/main.ts`, `saveSessionToDb` sends the difference from `storedSessions`,
+  so a window with old values can't overwrite another's change.
+
+## iPhone App
+
+`ios/`, SwiftUI, no dependencies. `cd ios && xcodegen` makes the project (not
+kept in git); the signing team goes in `ios/local.xcconfig`, also not in git
+(`DEVELOPMENT_TEAM = ...`). Tests: `xcodebuild ... test` with a simulator.
+
+- It talks to `/api/ws/client` (`src-tauri/src/client_api.rs`, messages listed at
+  the top). Paired devices sign in as for the phone web. `session_card` lists
+  what a device may know about a session; keep commands, env vars and the Claude
+  session id out of it.
+- `transcript.rs` decides what a conversation shows and folds steps together.
+  Entry ids come from positions in the history. The desktop has its own copy of
+  the rules (`messageAltitude`); change both.
+- Messages wait in an outbox until the Mac confirms them. Their uuid keeps a
+  repeated send from arriving twice.
+- `ChatScroll.swift` is UIKit on purpose: SwiftUI's scroll view loses its place
+  when a page arrives above while it is still moving.
+- Notifications (`push.rs`) go from the Mac straight to Apple and need
+  `AuthKey_<key id>.p8` in the app data folder. "Away" means nobody has touched
+  the Mac for two minutes.
 
 ## Later Bar (minimized sessions)
 

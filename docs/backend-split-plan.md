@@ -1,6 +1,8 @@
 # Backend split: plan for step 1
 
-Status: phase 0 done on one Mac; phase 1 not started. Written 2026-12-30 against v0.1.163.
+Status (2026-12-30): phase 1 released in v0.1.164. Phase 2 done apart from
+running the backend as its own program. Phase 3 done for the iPhone app, which
+runs in the simulator (`ios/`).
 
 Goal: Agent Hub's backend runs on its own, and any UI (today's Mac app, a Swift
 iPhone app, another Mac) is a client of one API. Step 2 (Swift iPhone app) and
@@ -101,10 +103,19 @@ Still to check: the notarized release itself.
 - Move the logic the main window owns into the backend.
 - Replace whole-record session saves with specific changes (rename, move,
   reorder).
-- Run it as its own background program. If the UI and backend versions differ,
+- Done: sessions are changed, closed and recovered in the backend
+  (`lifecycle.rs`); windows save only what they changed.
+- **Put off:** run it as its own background program. With the keeper, sessions
+  already outlive the app, so this gains nothing until there is another Mac UI
+  (step 3) or phase 4. Until then it is only risk. If the UI and backend versions differ,
   the UI says so and offers to restart the backend.
 
 ### 3. One API
+
+**Done differently for the iPhone app.** It got its own small API
+(`client_api.rs`, `/api/ws/client`), which sends what to show rather than the
+desktop's raw commands and events. The desktop keeps Tauri's `invoke` and
+`listen`. The rest of this section applies if the Mac UI ever leaves Tauri.
 
 - One authenticated WebSocket carries the existing command and event names. In
   the frontend, one small module replaces Tauri's `invoke` and `listen`, so most
@@ -137,3 +148,10 @@ backend, since the paths belong to the other machine.
 
 Phases 1 and 2 keep the current way of starting processes behind a setting for
 one release. Database changes only add, so the previous version can still open it.
+
+## Left to do for the iPhone app
+
+- An APNs key in the data folder, for notifications (`push.rs`).
+- Signing and installing on a real phone; then a while of real use.
+- Then remove `mobile-web/`, `mobile/`, `/api/ws/mobile` and the routes only
+  they use.
