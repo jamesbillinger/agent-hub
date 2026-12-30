@@ -213,6 +213,9 @@ kept in git); the signing team goes in `ios/local.xcconfig`, also not in git
   repeated send from arriving twice.
 - `ChatScroll.swift` is UIKit on purpose: SwiftUI's scroll view loses its place
   when a page arrives above while it is still moving.
+- `Macs` holds one `Hub` (connection, sessions, outbox) per paired Mac; all stay
+  connected while the app is open. A notification names only a session, so
+  `Macs.find` looks for the Mac that has it.
 - Notifications (`push.rs`) go from the Mac straight to Apple and need
   `AuthKey_<key id>.p8` in the app data folder. "Away" means nobody has touched
   the Mac for two minutes.
