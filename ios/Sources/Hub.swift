@@ -1,0 +1,292 @@
+import Foundation
+import Observation
+
+/// The connection to the Mac and everything it has told us.
+@MainActor @Observable
+final class Hub {
+    enum Link: Equatable { case connecting, connected, offline(String) }
+
+    struct Failure: LocalizedError {
+        let errorDescription: String?
+        static let offline = Failure(errorDescription: "Not connected")
+    }
+
+    /// A message typed here that the Mac hasn't confirmed. Sent again after a
+    /// dropped connection; its uuid keeps it from arriving twice.
+    struct Outgoing: Identifiable, Codable {
+        let uuid: String
+        let session: String
+        let text: String
+        let photos: [Photo]
+        var error: String?
+        var id: String { uuid }
+    }
+
+    private(set) var account = Account.load()
+    private(set) var link = Link.connecting
+    private(set) var host = ""
+    private(set) var sections: [Section] = []
+    private(set) var sessions: [String: Session] = [:]
+    private(set) var transcripts: [String: Transcript] = [:]
+    private(set) var queues: [String: [Queued]] = [:]
+    private(set) var outbox: [Outgoing] = Hub.loadOutbox() { didSet { Hub.saveOutbox(outbox) } }
+    /// A turn ended in a session that isn't open
+    var banner: Incoming?
+
+    @ObservationIgnored private var socket: URLSessionWebSocketTask?
+    @ObservationIgnored private var running: Task<Void, Never>?
+    @ObservationIgnored private var replies: [Int: CheckedContinuation<Incoming, Error>] = [:]
+    @ObservationIgnored private var nextRef = 1
+    @ObservationIgnored private var open: String?
+    @ObservationIgnored private var sending = false
+
+    // MARK: Connecting
+
+    func signIn(_ account: Account) {
+        Account.save(account)
+        self.account = account
+        connect()
+    }
+
+    func signOut() {
+        disconnect()
+        Account.save(nil)
+        account = nil
+        sections = []
+        sessions = [:]
+        transcripts = [:]
+        queues = [:]
+        outbox = []
+        open = nil
+    }
+
+    func connect() {
+        guard let account, running == nil else { return }
+        running = Task { [weak self] in
+            var wait = 0.5
+            while !Task.isCancelled {
+                let started = Date()
+                guard let problem = await self?.run(account) else { return }
+                if Task.isCancelled { return }
+                self?.lost(problem)
+                if Date().timeIntervalSince(started) > 20 { wait = 0.5 }
+                try? await Task.sleep(for: .seconds(wait))
+                wait = min(wait * 2, 15)
+            }
+        }
+    }
+
+    /// Also on going to the background: iOS would cut it off anyway.
+    func disconnect() {
+        running?.cancel()
+        running = nil
+        socket?.cancel(with: .goingAway, reason: nil)
+        socket = nil
+        failReplies()
+    }
+
+    func reconnect() {
+        disconnect()
+        connect()
+    }
+
+    /// Returns what ended the connection, or nil if this device was signed out.
+    private func run(_ account: Account) async -> String? {
+        if case .offline = link {} else { link = .connecting }
+        var request = URLRequest(url: account.socket, timeoutInterval: 10)
+        request.setValue("AgentHub-iOS", forHTTPHeaderField: "User-Agent")
+        let socket = URLSession.shared.webSocketTask(with: request)
+        socket.maximumMessageSize = 64 << 20
+        self.socket = socket
+        socket.resume()
+        // The Mac pings, but only our own ping notices a network that went away
+        let pinging = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                if Task.isCancelled { return }
+                let answered = await withTaskGroup(of: Bool.self) { group in
+                    group.addTask { await withCheckedContinuation { c in socket.sendPing { c.resume(returning: $0 == nil) } } }
+                    group.addTask { try? await Task.sleep(for: .seconds(8)); return false }
+                    let first = await group.next() ?? false
+                    if !first { socket.cancel(with: .abnormalClosure, reason: nil) }
+                    group.cancelAll()
+                    return first
+                }
+                if !answered { return }
+            }
+        }
+        defer { pinging.cancel() }
+        do {
+            try await socket.send(.string(encode(["type": "auth", "token": account.token])))
+            while true {
+                let data: Data
+                switch try await socket.receive() {
+                case .string(let text): data = Data(text.utf8)
+                case .data(let d): data = d
+                @unknown default: continue
+                }
+                // Off the main thread: a page of a conversation takes a while to read
+                guard let message = await Task.detached(operation: { try? Incoming.decoder.decode(Incoming.self, from: data) }).value
+                else { continue }
+                if Task.isCancelled { return "" }
+                if message.type == "signed_out" {
+                    running = nil
+                    signOut()
+                    return nil
+                }
+                receive(message)
+            }
+        } catch {
+            return (error as? URLError)?.code == .cancelled ? "" : error.localizedDescription
+        }
+    }
+
+    private func lost(_ problem: String) {
+        link = .offline(problem)
+        socket = nil
+        failReplies()
+    }
+
+    private func failReplies() {
+        let waiting = replies
+        replies = [:]
+        for c in waiting.values { c.resume(throwing: Failure.offline) }
+    }
+
+    // MARK: Receiving
+
+    private func receive(_ m: Incoming) {
+        switch m.type {
+        case "hello":
+            link = .connected
+            host = m.host ?? ""
+            if let open { post(["type": "open", "session": open]) }
+            flushOutbox()
+        case "sessions":
+            sections = m.sections ?? []
+            sessions = Dictionary((m.sessions ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        case "status":
+            guard let id = m.session else { return }
+            sessions[id]?.running = m.running ?? false
+            sessions[id]?.busy = m.busy ?? false
+        case "transcript":
+            guard let id = m.session else { return }
+            transcripts[id, default: Transcript()].open(m.entries ?? [], more: m.more ?? false)
+            sessions[id]?.running = m.running ?? false
+            sessions[id]?.busy = m.busy ?? false
+        case "entries":
+            if let id = m.session { transcripts[id]?.apply(m.entries ?? []) }
+        case "queue":
+            if let id = m.session { queues[id] = m.messages }
+        case "turn_ended":
+            if m.session != open { banner = m }
+        case "reply":
+            guard let ref = m.ref, let c = replies.removeValue(forKey: ref) else { return }
+            if case .message(let text) = m.error { c.resume(throwing: Failure(errorDescription: text)) } else { c.resume(returning: m) }
+        default: break
+        }
+    }
+
+    // MARK: Asking
+
+    private func encode(_ body: [String: Any]) -> String {
+        String(decoding: (try? JSONSerialization.data(withJSONObject: body)) ?? Data(), as: UTF8.self)
+    }
+
+    /// Send without waiting for an answer.
+    private func post(_ body: [String: Any]) {
+        guard let socket, link == .connected else { return }
+        let text = encode(body)
+        Task { try? await socket.send(.string(text)) }
+    }
+
+    @discardableResult
+    func ask(_ type: String, _ session: String, _ more: [String: Any] = [:]) async throws -> Incoming {
+        guard let socket, link == .connected else { throw Failure.offline }
+        let ref = nextRef
+        nextRef += 1
+        let text = encode(more.merging(["type": type, "session": session, "ref": ref]) { $1 })
+        return try await withCheckedThrowingContinuation { c in
+            replies[ref] = c
+            Task {
+                do { try await socket.send(.string(text)) } catch {
+                    replies.removeValue(forKey: ref)?.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    // MARK: Sessions
+
+    func open(_ session: String) {
+        guard open != session else { return }
+        if let open { post(["type": "close", "session": open]) }
+        open = session
+        if banner?.session == session { banner = nil }
+        if transcripts[session] == nil { transcripts[session] = Transcript() }
+        post(["type": "open", "session": session])
+    }
+
+    func close(_ session: String) {
+        guard open == session else { return }
+        open = nil
+        post(["type": "close", "session": session])
+    }
+
+    func loadEarlier(_ session: String) async {
+        guard let t = transcripts[session], t.more, let first = t.entries.first else { return }
+        guard let page = try? await ask("earlier", session, ["before": first.id]) else { return }
+        // Reopened while waiting: the page no longer joins on
+        guard transcripts[session]?.entries.first?.id == first.id else { return }
+        transcripts[session]?.prepend(page.entries ?? [], more: page.more ?? false)
+    }
+
+    // MARK: Sending
+
+    func send(_ text: String, photos: [Photo], to session: String) {
+        outbox.append(Outgoing(uuid: UUID().uuidString.lowercased(), session: session, text: text, photos: photos))
+        flushOutbox()
+    }
+
+    func retry(_ message: Outgoing) {
+        guard let i = outbox.firstIndex(where: { $0.uuid == message.uuid }) else { return }
+        outbox[i].error = nil
+        flushOutbox()
+    }
+
+    func discard(_ message: Outgoing) {
+        outbox.removeAll { $0.uuid == message.uuid }
+    }
+
+    /// One at a time, so they arrive in the order they were typed.
+    private func flushOutbox() {
+        guard !sending else { return }
+        sending = true
+        Task {
+            defer { sending = false }
+            while let next = outbox.first(where: { $0.error == nil }) {
+                let photos = next.photos.map { ["media_type": $0.mediaType, "data": $0.data.base64EncodedString()] }
+                do {
+                    try await ask("send", next.session, ["uuid": next.uuid, "text": next.text, "images": photos])
+                    outbox.removeAll { $0.uuid == next.uuid }
+                } catch {
+                    // Not connected: it goes out on reconnecting
+                    guard link == .connected, error as? Failure != nil, error.localizedDescription != Failure.offline.localizedDescription else { return }
+                    if let i = outbox.firstIndex(where: { $0.uuid == next.uuid }) { outbox[i].error = error.localizedDescription }
+                }
+            }
+        }
+    }
+
+    private static let outboxFile = URL.applicationSupportDirectory.appending(path: "outbox.json")
+
+    private static func loadOutbox() -> [Outgoing] {
+        guard let data = try? Data(contentsOf: outboxFile) else { return [] }
+        return (try? JSONDecoder().decode([Outgoing].self, from: data)) ?? []
+    }
+
+    private static func saveOutbox(_ messages: [Outgoing]) {
+        try? FileManager.default.createDirectory(at: .applicationSupportDirectory, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(messages).write(to: outboxFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+}

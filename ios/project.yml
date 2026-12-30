@@ -1,0 +1,50 @@
+# `xcodegen` makes AgentHub.xcodeproj from this; the project itself isn't kept.
+name: AgentHub
+options:
+  bundleIdPrefix: com.jamesbillinger
+  deploymentTarget: { iOS: "18.0" }
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    # The signing team goes in ios/local.xcconfig, which git ignores
+configFiles:
+  Debug: base.xcconfig
+  Release: base.xcconfig
+targets:
+  AgentHub:
+    type: application
+    platform: iOS
+    sources: [Sources, Assets.xcassets]
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Agent Hub
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        ITSAppUsesNonExemptEncryption: false
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        NSLocalNetworkUsageDescription: Connects to Agent Hub on your Mac.
+        # Plain http is allowed only to the local network; anywhere else is https
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true }
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jamesbillinger.agent-hub.ios
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  AgentHubTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies: [{ target: AgentHub }]
+    settings:
+      base: { GENERATE_INFOPLIST_FILE: YES }
+schemes:
+  AgentHub:
+    build: { targets: { AgentHub: all, AgentHubTests: [test] } }
+    test: { targets: [AgentHubTests] }
