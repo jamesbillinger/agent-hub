@@ -10082,6 +10082,8 @@ type Altitude = "readable" | "activity" | "hidden";
 function messageAltitude(message: ClaudeJsonMessage): Altitude {
   if (message.type === "user") {
     const content = message.result ?? message.message?.content;
+    // Claude being told about its own background work; nobody typed it
+    if (typeof content === "string" && content.startsWith("<task-notification>")) return "hidden";
     const hasText = typeof content === "string" && content.trim().length > 0;
     return hasText || (message.images?.length ?? 0) > 0 ? "readable" : "hidden";
   }

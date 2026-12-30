@@ -140,6 +140,10 @@ impl Transcript {
     fn read_user(&mut self, at: usize, m: &Value, changed: &mut Vec<usize>) {
         let content = &m["message"]["content"];
         if let Some(text) = m["result"].as_str().or(content.as_str()) {
+            // Claude being told about its own background work; nobody typed it
+            if text.starts_with("<task-notification>") {
+                return;
+            }
             let kind = if m["result"].is_null() && is_summary(text) { Kind::Summary } else { Kind::User };
             let images = m["images"].as_array().map_or(0, Vec::len);
             if text.trim().is_empty() && images > 0 {
@@ -426,6 +430,7 @@ mod tests {
             said("a"),
             json!({ "type": "result", "is_error": false, "result": "a" }),
             json!({ "type": "system", "subtype": "stopped", "result": "--- Session stopped ---" }),
+            json!({ "type": "user", "message": { "content": "<task-notification>\n<task-id>x</task-id>" } }),
             json!({ "type": "user", "message": { "content": "This session is being continued from a previous conversation that" } }),
         ];
         let built = Transcript::build(&all);

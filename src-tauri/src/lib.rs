@@ -2664,12 +2664,14 @@ fn load_claude_session_history(session_id: String, project: String) -> Result<Ve
         if let Ok(line) = line {
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&line) {
                 // Include the message types the mobile + desktop renderers
-                // know how to handle. Skip attachments (huge skill_listing
-                // bodies) and bookkeeping records (queue-operation,
+                // know how to handle. Skip other attachments (huge
+                // skill_listing bodies) and bookkeeping records (queue-operation,
                 // last-prompt, permission-mode, file-history-snapshot).
                 if let Some(msg_type) = json.get("type").and_then(|t| t.as_str()) {
                     if matches!(msg_type, "user" | "assistant" | "system" | "result") {
-                        messages.push(json);
+                        messages.push(with_images_as_typed(json));
+                    } else if let Some(message) = message_taken_mid_turn(&json) {
+                        messages.push(message);
                     }
                 }
             }
@@ -2677,6 +2679,36 @@ fn load_claude_session_history(session_id: String, project: String) -> Result<Ve
     }
 
     Ok(messages)
+}
+
+/// The CLI files a message it took in during a turn as an attachment.
+#[cfg(not(target_os = "ios"))]
+fn message_taken_mid_turn(record: &serde_json::Value) -> Option<serde_json::Value> {
+    let queued = record.get("attachment")?;
+    if queued["type"] != "queued_command" || queued["commandMode"] != "prompt" || queued["isMeta"] == true {
+        return None;
+    }
+    Some(typed_record(record, &queued["source_uuid"], &queued["prompt"]))
+}
+
+/// A message sent with images, in the form the app shows; others as they are.
+#[cfg(not(target_os = "ios"))]
+fn with_images_as_typed(record: serde_json::Value) -> serde_json::Value {
+    let content = &record["message"]["content"];
+    let typed = record["type"] == "user"
+        && record["isMeta"] != true
+        && content.as_array().is_some_and(|c| c.iter().any(|b| b["type"] == "image"));
+    if typed { typed_record(&record, &record["uuid"], content) } else { record }
+}
+
+#[cfg(not(target_os = "ios"))]
+fn typed_record(record: &serde_json::Value, uuid: &serde_json::Value, content: &serde_json::Value) -> serde_json::Value {
+    let mut typed = kept::as_typed(&serde_json::json!({ "uuid": uuid, "message": { "content": content } }));
+    match record["timestamp"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()) {
+        Some(at) => typed["received_at"] = serde_json::json!(at.timestamp_millis()),
+        None => { typed.as_object_mut().map(|t| t.remove("received_at")); }
+    }
+    typed
 }
 
 #[cfg(target_os = "ios")]
@@ -7515,6 +7547,27 @@ mod tests {
             let parsed = parse_claude_json(&line).expect("should parse");
             assert_eq!(serde_json::to_value(&parsed).unwrap()["message"]["content"], content);
         }
+    }
+
+    #[test]
+    fn queued_and_image_messages_in_claudes_files_are_messages() {
+        let queued = |mode: &str| serde_json::json!({
+            "type": "attachment", "uuid": "x", "timestamp": "2026-12-30T17:07:52.239Z",
+            "attachment": { "type": "queued_command", "commandMode": mode, "prompt": "Also this", "source_uuid": "u1" }
+        });
+        let m = message_taken_mid_turn(&queued("prompt")).unwrap();
+        assert_eq!((&m["type"], &m["uuid"], &m["result"]), (&"user".into(), &"u1".into(), &"Also this".into()));
+        assert_eq!(m["received_at"], 1798650472239i64);
+        assert!(message_taken_mid_turn(&queued("task-notification")).is_none());
+
+        let image = serde_json::json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AA" } });
+        let m = with_images_as_typed(serde_json::json!({
+            "type": "user", "uuid": "u2", "message": { "content": [image, { "type": "text", "text": "What is this?" }] }
+        }));
+        assert_eq!((&m["uuid"], &m["result"], &m["images"][0]["base64Data"]), (&"u2".into(), &"What is this?".into(), &"AA".into()));
+        // A tool's answer can hold an image too; nobody typed that
+        let tool = serde_json::json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "content": [image] }] } });
+        assert_eq!(with_images_as_typed(tool.clone()), tool);
     }
 
     #[test]
