@@ -399,6 +399,13 @@
             <p class="form-hint">After each turn Claude Code predicts what you'll ask next and shows it in the empty message box; press Tab to use it. Takes effect when a session's process next starts.</p>
           </div>
           <div class="form-group checkbox-group">
+            <label for="settings-keep-sessions">
+              <input type="checkbox" id="settings-keep-sessions" checked />
+              Keep sessions running while the app restarts
+            </label>
+            <p class="form-hint">Chat sessions carry on through an update, a restart or a crash, and are picked up again when the app is back. Quitting still stops them. Takes effect when a session's process next starts; terminal sessions always stop with the app.</p>
+          </div>
+          <div class="form-group checkbox-group">
             <label for="settings-idle-compact">
               <input type="checkbox" id="settings-idle-compact" checked />
               Compact idle sessions before their cache expires

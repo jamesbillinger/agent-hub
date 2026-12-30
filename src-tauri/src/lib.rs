@@ -43,6 +43,14 @@ use tower_http::services::ServeDir;
 #[cfg(not(target_os = "ios"))]
 mod mcp;
 
+// Holds the Claude processes, so sessions outlive an app restart
+#[cfg(not(target_os = "ios"))]
+mod keeper;
+#[cfg(not(target_os = "ios"))]
+mod kept;
+#[cfg(not(target_os = "ios"))]
+pub use keeper::run_if_asked as run_keeper_if_asked;
+
 // Full-content search index (wraps Claude's on-disk JSONL files).
 mod search;
 
@@ -77,6 +85,8 @@ struct JsonProcess {
     /// Identifies which spawn owns this entry, so a dying process can tell
     /// whether the map still holds *its* handle or a replacement's.
     child_id: u32,
+    /// The keeper holds it: it may outlive this app (see kept.rs)
+    kept: bool,
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -177,6 +187,7 @@ static PENDING_DELIVERY: Lazy<Mutex<HashMap<String, HashMap<String, serde_json::
 /// in, forget it once cancelled.
 #[cfg(not(target_os = "ios"))]
 fn settle_pending_delivery(session_id: &str, uuid: &str, state: &str) {
+    kept::settle_queued(session_id, uuid, state);
     let msg = {
         let mut pending = PENDING_DELIVERY.lock();
         let Some(per_session) = pending.get_mut(session_id) else { return };
@@ -551,10 +562,20 @@ fn parse_buffer_to_messages(buffer: &str) -> Vec<serde_json::Value> {
 /// Ensures DB history is loaded first so we have the complete picture.
 #[cfg(not(target_os = "ios"))]
 fn append_session_message(session_id: &str, message: serde_json::Value) {
+    append_session_message_from(session_id, message, None);
+}
+
+/// `source` is the output line the message came from. It is noted under the
+/// same lock as the message, so a save never covers one without the other.
+#[cfg(not(target_os = "ios"))]
+fn append_session_message_from(session_id: &str, message: serde_json::Value, source: Option<&kept::Source>) {
     ensure_session_messages_loaded(session_id);
     {
         let mut messages = SESSION_MESSAGES.lock();
         messages.entry(session_id.to_string()).or_default().push(message);
+        if let Some(source) = source {
+            kept::note_handled(session_id, source);
+        }
     }
     SESSION_MESSAGES_DIRTY.lock().insert(session_id.to_string());
 }
@@ -573,13 +594,30 @@ fn persist_session_messages(session_id: &str) {
     // Clear first: an append that lands mid-write re-marks the session
     SESSION_MESSAGES_DIRTY.lock().remove(session_id);
     let already = saved.get(session_id).copied().unwrap_or(0);
-    let added = match SESSION_MESSAGES.lock().get(session_id) {
-        Some(m) if m.len() > already => m[already..].to_vec(),
-        _ => return,
+    let (added, handled) = {
+        let messages = SESSION_MESSAGES.lock();
+        let added = match messages.get(session_id) {
+            Some(m) if m.len() > already => m[already..].to_vec(),
+            _ => Vec::new(),
+        };
+        (added, kept::handled(session_id))
     };
-    let result = append_history_chunk(&DB_CONNECTION.lock(), session_id, &added);
+    if added.is_empty() && handled.is_empty() {
+        return;
+    }
+    let result = {
+        let mut conn = DB_CONNECTION.lock();
+        conn.transaction().map_err(|e| e.to_string()).and_then(|tx| {
+            if !added.is_empty() {
+                append_history_chunk(&tx, session_id, &added)?;
+            }
+            kept::save_progress(&tx, &handled)?;
+            tx.commit().map_err(|e| e.to_string())
+        })
+    };
     match result {
         Ok(()) => {
+            kept::saved(&handled);
             saved.insert(session_id.to_string(), already + added.len());
         }
         Err(e) => {
@@ -796,6 +834,10 @@ struct AppSettings {
     /// predicts the next prompt, offered as a Tab-to-accept placeholder.
     #[serde(default = "default_true")]
     prompt_suggestions_enabled: bool,
+    /// Start chat sessions through the keeper, so they keep running while the
+    /// app restarts or updates (see keeper.rs)
+    #[serde(default = "default_true")]
+    keep_sessions_enabled: bool,
     /// Compact an idle chat session just before its 1h prompt cache lapses,
     /// when its context is at least `idle_compact_min_tokens`. Read by the
     /// backend's cache sweeper (`sweep_caches`).
@@ -905,6 +947,7 @@ impl Default for AppSettings {
             show_active_sessions_group: true,
             ai_titles_enabled: true,
             prompt_suggestions_enabled: true,
+            keep_sessions_enabled: true,
             idle_compact_enabled: true,
             idle_compact_min_tokens: default_idle_compact_min_tokens(),
             grid_view: false,
@@ -1290,6 +1333,9 @@ fn run_db_migrations() {
     // Chat history saved since the session's terminal_buffers row, in order
     conn.execute_batch(HISTORY_CHUNKS_SCHEMA).expect("Failed to create history_chunks table");
 
+    #[cfg(not(target_os = "ios"))]
+    conn.execute_batch(kept::SCHEMA).expect("Failed to create kept_runs table");
+
     // Create paired_devices table for remote access authentication
     conn.execute(
         "CREATE TABLE IF NOT EXISTS paired_devices (
@@ -1477,6 +1523,10 @@ fn cleanup_orphaned_processes() {
     };
     // Process orphans without holding the DB lock (kill/sleep can be slow)
     for (session_id, pid) in orphans {
+        // Picked up from the keeper, or started since we launched
+        if JSON_PROCESSES.lock().get(&session_id).is_some_and(|p| p.child_id == pid) {
+            continue;
+        }
         if is_process_running(pid) {
             println!("Killing orphaned process for session {}: PID {}", session_id, pid);
             unsafe {
@@ -3172,82 +3222,77 @@ fn spawn_json_process(
         .map(|d| shellexpand::tilde(&d).to_string())
         .unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/".to_string()));
 
+    if cmd_str.trim().is_empty() {
+        return Err(json_spawn_failed(&app, &session_id, "Empty command".to_string()));
+    }
+
+    // Use an interactive shell to ensure PATH includes user-installed tools like nvm
+    // GUI apps on macOS don't inherit the user's shell PATH
+    // -i sources ~/.zshrc (where nvm is typically configured)
+    // -l sources ~/.zprofile (login files)
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+    let args: Vec<String> = ["-i", "-l", "-c", &cmd_str].iter().map(|a| a.to_string()).collect();
+
+    // Changes to our own environment; None removes a variable
+    let mut env: Vec<(String, Option<String>)> = Vec::new();
+    for (key, value) in identity_envs {
+        env.push((key.to_string(), Some(value)));
+    }
+
+    // The CLI leaves its Artifact tools out of --print sessions unless
+    // this is set; without them a claude.ai/artifact link can't be opened.
+    env.push(("CLAUDE_CODE_ARTIFACT".to_string(), Some("1".to_string())));
+
+    // Parse custom environment variables (JSON string of key-value pairs)
+    let custom_envs: std::collections::HashMap<String, String> = env_vars
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+
+    // Apply global CLAUDE_CONFIG_DIR from app settings (if not overridden per-session)
+    if let Some(expanded) = resolve_claude_config_dir(&custom_envs) {
+        env.push(("CLAUDE_CONFIG_DIR".to_string(), Some(expanded)));
+    }
+
+    // Apply custom environment variables (per-session, can override global)
+    // A value of "default" means "don't set this env var" (use the tool's built-in default)
+    for (key, value) in &custom_envs {
+        let set = !(value.eq_ignore_ascii_case("default") || value == "~");
+        env.push((key.clone(), set.then(|| shellexpand::tilde(value).to_string())));
+    }
+
+    if kept::available() {
+        return kept::spawn(app.clone(), &session_id, shell, args, work_dir, &env)
+            .map_err(|e| json_spawn_failed(&app, &session_id, format!("Failed to spawn process: {}", e)));
+    }
+
     // Create channel for stdin
     let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<String>(100);
 
     // Create channel to signal when process is ready (registered in JSON_PROCESSES)
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
 
-    let session_id_clone = session_id.clone();
-    let app_clone = app.clone();
-
     // Spawn the process in a tokio task
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().expect("Failed to create runtime");
         rt.block_on(async move {
-            // Check for empty command
-            if cmd_str.trim().is_empty() {
-                let _ = app_clone.emit("json-process-error", serde_json::json!({
-                    "session_id": session_id_clone,
-                    "error": "Empty command"
-                }));
-                let _ = ready_tx.send(Err("Empty command".to_string()));
-                return;
-            }
-
-            // Use an interactive shell to ensure PATH includes user-installed tools like nvm
-            // GUI apps on macOS don't inherit the user's shell PATH
-            // -i sources ~/.zshrc (where nvm is typically configured)
-            // -l sources ~/.zprofile (login files)
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
-
-            // Parse custom environment variables (JSON string of key-value pairs)
-            let custom_envs: std::collections::HashMap<String, String> = env_vars
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default();
-
             let mut cmd = Command::new(&shell);
-            cmd.args(&["-i", "-l", "-c", &cmd_str])
+            cmd.args(&args)
                 .current_dir(&work_dir)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-
-            for (key, value) in &identity_envs {
-                cmd.env(key, value);
+            for (key, value) in &env {
+                match value {
+                    Some(v) => cmd.env(key, v),
+                    None => cmd.env_remove(key),
+                };
             }
 
-            // The CLI leaves its Artifact tools out of --print sessions unless
-            // this is set; without them a claude.ai/artifact link can't be opened.
-            cmd.env("CLAUDE_CODE_ARTIFACT", "1");
-
-            // Apply global CLAUDE_CONFIG_DIR from app settings (if not overridden per-session)
-            if let Some(expanded) = resolve_claude_config_dir(&custom_envs) {
-                cmd.env("CLAUDE_CONFIG_DIR", &expanded);
-            }
-
-            // Apply custom environment variables (per-session, can override global)
-            // A value of "default" means "don't set this env var" (use the tool's built-in default)
-            for (key, value) in &custom_envs {
-                if value.eq_ignore_ascii_case("default") || value == "~" {
-                    cmd.env_remove(key);
-                } else {
-                    let expanded = shellexpand::tilde(&value).to_string();
-                    cmd.env(key, &expanded);
-                }
-            }
-
-            let mut child = match cmd.spawn()
-            {
+            let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
-                    let err_msg = format!("Failed to spawn process: {}", e);
-                    let _ = app_clone.emit("json-process-error", serde_json::json!({
-                        "session_id": session_id_clone,
-                        "error": &err_msg
-                    }));
-                    let _ = ready_tx.send(Err(err_msg));
+                    let _ = ready_tx.send(Err(json_spawn_failed(&app, &session_id, format!("Failed to spawn process: {}", e))));
                     return;
                 }
             };
@@ -3262,38 +3307,13 @@ fn spawn_json_process(
             // Create broadcast channel for WebSocket clients
             let (broadcast_tx, _rx) = broadcast::channel::<String>(256);
 
-            // Store the process handle and broadcast channel
-            {
-                let mut processes = JSON_PROCESSES.lock();
-                processes.insert(session_id_clone.clone(), JsonProcess {
-                    stdin: stdin_tx.clone(),
-                    child_id,
-                });
-            }
-            {
-                let mut broadcasters = JSON_BROADCASTERS.lock();
-                broadcasters.insert(session_id_clone.clone(), broadcast_tx.clone());
-            }
-
-            // A fresh process has no turn in flight, whatever the last one left
-            TURN_STATE.lock().entry(session_id_clone.clone()).or_default().busy = false;
+            register_json_process(&app, &session_id, child_id, stdin_tx.clone(), broadcast_tx.clone(), false);
 
             // Signal that process is ready - WebSocket connections can now find it
             let _ = ready_tx.send(Ok(()));
 
-            // Save the PID to database for crash recovery
-            save_session_pid(&session_id_clone, Some(child_id));
-
-            // Notify that process started
-            let _ = app_clone.emit("json-process-started", serde_json::json!({
-                "session_id": session_id_clone
-            }));
-
-            // Notify WebSocket clients that session started
-            broadcast_session_status(&session_id_clone, true);
-
             // Spawn task to handle stdin
-            let session_id_stdin = session_id_clone.clone();
+            let session_id_stdin = session_id.clone();
             tokio::spawn(async move {
                 while let Some(data) = stdin_rx.recv().await {
                     if let Err(e) = stdin.write_all(data.as_bytes()).await {
@@ -3307,202 +3327,27 @@ fn spawn_json_process(
                 }
             });
 
-            // Spawn task to handle stdout
-            let app_stdout = app_clone.clone();
-            let session_id_stdout = session_id_clone.clone();
-            let broadcast_stdout = broadcast_tx.clone();
+            // Spawn tasks to handle stdout, and stderr (usually non-JSON debug output)
+            let (app_out, sid_out, tx_out) = (app.clone(), session_id.clone(), broadcast_tx.clone());
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
-                    // Protocol lines about our own stdin traffic, not
-                    // conversation: handled here, never shown as messages
-                    if let Some((name, mut payload)) = stream_protocol_event(&line) {
-                        if name == "json-command-lifecycle" {
-                            if let (Some(uuid), Some(state)) = (
-                                payload["command_uuid"].as_str(),
-                                payload["state"].as_str(),
-                            ) {
-                                settle_pending_delivery(&session_id_stdout, uuid, state);
-                            }
-                        }
-                        // Mobile web gets the same events, e.g. "command_lifecycle"
-                        let mut mobile = payload.clone();
-                        mobile["type"] = serde_json::json!(name.trim_start_matches("json-").replace('-', "_"));
-                        mobile["sessionId"] = serde_json::json!(session_id_stdout);
-                        broadcast_to_session_subscribers(&session_id_stdout, &mobile.to_string());
-
-                        payload["session_id"] = serde_json::json!(session_id_stdout);
-                        let _ = app_stdout.emit(name, payload);
-                        continue;
-                    }
-                    // Parse JSON and emit structured message (new event)
-                    // This offloads JSON parsing from the frontend
-                    if let Some(mut parsed) = parse_claude_json(&line) {
-                        parsed.received_at = Some(chrono::Utc::now().timestamp_millis());
-                        // Detect processing state changes
-                        let is_result = parsed.msg_type == "result";
-                        match parsed.msg_type.as_str() {
-                            "assistant" => {
-                                TURN_STATE.lock().entry(session_id_stdout.clone()).or_default().busy = true;
-                                broadcast_processing_status(&session_id_stdout, true);
-                                record_cache_state_from_line(&session_id_stdout, &line);
-                            }
-                            "result" => {
-                                {
-                                    let mut turns = TURN_STATE.lock();
-                                    let t = turns.entry(session_id_stdout.clone()).or_default();
-                                    t.results += 1;
-                                    t.busy = false;
-                                }
-                                broadcast_processing_status(&session_id_stdout, false);
-                            }
-                            _ => {}
-                        }
-
-                        // Track message in backend-side buffer
-                        if let Ok(msg_value) = serde_json::to_value(&parsed) {
-                            append_session_message(&session_id_stdout, msg_value);
-                        }
-                        // Save to DB on result messages (conversation turn complete)
-                        if is_result {
-                            save_session_messages_to_db(&session_id_stdout);
-                            maybe_generate_session_title(app_stdout.clone(), &session_id_stdout);
-                            #[cfg(not(target_os = "ios"))]
-                            if let Some(text) = serde_json::from_str::<serde_json::Value>(&line)
-                                .ok()
-                                .and_then(|v| v.get("result").and_then(|r| r.as_str()).map(|r| r.to_string()))
-                            {
-                                pr_review::on_turn_result(&session_id_stdout, &text);
-                            }
-                        }
-
-                        // Emit pre-parsed message to Tauri frontend
-                        let _ = app_stdout.emit("json-process-message", serde_json::json!({
-                            "session_id": session_id_stdout,
-                            "message": parsed
-                        }));
-
-                        // Broadcast to mobile WebSocket subscribers (pre-parsed)
-                        let msg = serde_json::json!({
-                            "type": "chat_message",
-                            "sessionId": session_id_stdout,
-                            "message": parsed
-                        }).to_string();
-                        broadcast_to_session_subscribers(&session_id_stdout, &msg);
-
-                        // Broadcast to legacy WebSocket clients (raw string for backward compat)
-                        let data = line.clone() + "\n";
-                        let _ = broadcast_stdout.send(data);
-                    } else {
-                        // Failed to parse - emit raw line for debugging
-                        eprintln!("Failed to parse Claude JSON: {}", &line);
-                        let data = line + "\n";
-                        let _ = app_stdout.emit("json-process-output", serde_json::json!({
-                            "session_id": session_id_stdout,
-                            "data": &data
-                        }));
-                        let _ = broadcast_stdout.send(data);
-                    }
+                    let now = chrono::Utc::now().timestamp_millis();
+                    handle_json_line(&app_out, &sid_out, line, now, false, &tx_out, None);
                 }
             });
-
-            // Spawn task to handle stderr (usually non-JSON debug output)
-            let app_stderr = app_clone.clone();
-            let session_id_stderr = session_id_clone.clone();
-            let broadcast_stderr = broadcast_tx.clone();
+            let (app_err, sid_err, tx_err) = (app.clone(), session_id.clone(), broadcast_tx.clone());
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
-                    // Try to parse as JSON first (some errors come as JSON)
-                    if let Some(parsed) = parse_claude_json(&line) {
-                        // Track in backend-side buffer
-                        if let Ok(msg_value) = serde_json::to_value(&parsed) {
-                            append_session_message(&session_id_stderr, msg_value);
-                        }
-
-                        let _ = app_stderr.emit("json-process-message", serde_json::json!({
-                            "session_id": session_id_stderr,
-                            "message": parsed
-                        }));
-                        let msg = serde_json::json!({
-                            "type": "chat_message",
-                            "sessionId": session_id_stderr,
-                            "message": parsed
-                        }).to_string();
-                        broadcast_to_session_subscribers(&session_id_stderr, &msg);
-                        let data = line.clone() + "\n";
-                        let _ = broadcast_stderr.send(data);
-                    } else {
-                        // Non-JSON stderr - emit as raw output
-                        let data = line + "\n";
-                        let _ = app_stderr.emit("json-process-output", serde_json::json!({
-                            "session_id": session_id_stderr,
-                            "data": &data
-                        }));
-                        let _ = broadcast_stderr.send(data);
-                    }
+                    let now = chrono::Utc::now().timestamp_millis();
+                    handle_json_line(&app_err, &sid_err, line, now, true, &tx_err, None);
                 }
             });
 
             // Wait for process to exit
-            match child.wait().await {
-                Ok(status) => {
-                    let _ = app_clone.emit("json-process-exit", serde_json::json!({
-                        "session_id": session_id_clone,
-                        "exit_code": status.code()
-                    }));
-                }
-                Err(e) => {
-                    let _ = app_clone.emit("json-process-error", serde_json::json!({
-                        "session_id": session_id_clone,
-                        "error": format!("Process error: {}", e)
-                    }));
-                }
-            }
-
-            // Save any remaining messages to DB before cleanup
-            save_session_messages_to_db(&session_id_clone);
-
-            // Only tear down if *this* child is still the registered process.
-            //
-            // The maps are keyed by session id alone, so a restart (model
-            // switch, /reset) that spawns a replacement before this thread
-            // notices the old exit would otherwise have the dying process
-            // delete the live one's entries. The UI would still show the
-            // session as running while every send failed with "Process not
-            // found". Draining stdout/stderr and save_session_messages_to_db()
-            // above make that window wide enough to hit in practice on a long
-            // session - exactly when a model switch is most likely.
-            if !owns_session_slot(&session_id_clone, child_id) {
-                return;
-            }
-
-            // Clean up
-            {
-                let mut processes = JSON_PROCESSES.lock();
-                processes.remove(&session_id_clone);
-            }
-            {
-                let mut broadcasters = JSON_BROADCASTERS.lock();
-                broadcasters.remove(&session_id_clone);
-            }
-            // Clear in-memory message buffer (already saved to DB)
-            {
-                let mut saved = SESSION_MESSAGES_SAVED.lock();
-                saved.remove(&session_id_clone);
-                let mut messages = SESSION_MESSAGES.lock();
-                messages.remove(&session_id_clone);
-            }
-            {
-                let mut loaded = SESSION_MESSAGES_LOADED.lock();
-                loaded.remove(&session_id_clone);
-            }
-            // The CLI's queue died with it: never delivered, never persisted
-            PENDING_DELIVERY.lock().remove(&session_id_clone);
-            // Clear the PID from database
-            save_session_pid(&session_id_clone, None);
-            // Notify WebSocket clients that session stopped
-            broadcast_session_status(&session_id_clone, false);
+            let ended = child.wait().await.map(|s| s.code()).map_err(|e| e.to_string());
+            finish_json_process(&app, &session_id, child_id, ended);
         });
     });
 
@@ -3516,6 +3361,197 @@ fn spawn_json_process(
     }
 }
 
+/// Tell the windows a session couldn't start; returns the error for the caller.
+#[cfg(not(target_os = "ios"))]
+fn json_spawn_failed(app: &AppHandle, session_id: &str, error: String) -> String {
+    let _ = app.emit("json-process-error", serde_json::json!({ "session_id": session_id, "error": &error }));
+    error
+}
+
+/// A session's process is running: make it reachable and say so.
+#[cfg(not(target_os = "ios"))]
+fn register_json_process(
+    app: &AppHandle,
+    session_id: &str,
+    child_id: u32,
+    stdin: tokio::sync::mpsc::Sender<String>,
+    broadcaster: broadcast::Sender<String>,
+    kept: bool,
+) {
+    JSON_PROCESSES.lock().insert(session_id.to_string(), JsonProcess { stdin, child_id, kept });
+    JSON_BROADCASTERS.lock().insert(session_id.to_string(), broadcaster);
+
+    // A fresh process has no turn in flight, whatever the last one left
+    TURN_STATE.lock().entry(session_id.to_string()).or_default().busy = false;
+
+    // Save the PID to database for crash recovery
+    save_session_pid(session_id, Some(child_id));
+
+    // Notify that process started
+    let _ = app.emit("json-process-started", serde_json::json!({ "session_id": session_id }));
+
+    // Notify WebSocket clients that session started
+    broadcast_session_status(session_id, true);
+}
+
+/// Handle one line a session's process printed. `at` is when it did, in ms;
+/// `source` identifies the line when the keeper holds the process.
+#[cfg(not(target_os = "ios"))]
+fn handle_json_line(
+    app: &AppHandle,
+    session_id: &str,
+    line: String,
+    at: i64,
+    is_stderr: bool,
+    broadcaster: &broadcast::Sender<String>,
+    source: Option<&kept::Source>,
+) {
+    // Protocol lines about our own stdin traffic, not
+    // conversation: handled here, never shown as messages
+    if let Some((name, mut payload)) = stream_protocol_event(&line).filter(|_| !is_stderr) {
+        if name == "json-command-lifecycle" {
+            if let (Some(uuid), Some(state)) = (
+                payload["command_uuid"].as_str(),
+                payload["state"].as_str(),
+            ) {
+                settle_pending_delivery(session_id, uuid, state);
+            }
+        }
+        // Mobile web gets the same events, e.g. "command_lifecycle"
+        let mut mobile = payload.clone();
+        mobile["type"] = serde_json::json!(name.trim_start_matches("json-").replace('-', "_"));
+        mobile["sessionId"] = serde_json::json!(session_id);
+        broadcast_to_session_subscribers(session_id, &mobile.to_string());
+
+        payload["session_id"] = serde_json::json!(session_id);
+        let _ = app.emit(name, payload);
+        return;
+    }
+
+    // Parse JSON and emit structured message, which offloads parsing from the
+    // frontend. On stderr some errors come as JSON too.
+    let Some(mut parsed) = parse_claude_json(&line) else {
+        // Raw line, for debugging
+        if !is_stderr {
+            eprintln!("Failed to parse Claude JSON: {}", &line);
+        }
+        let data = line + "\n";
+        let _ = app.emit("json-process-output", serde_json::json!({
+            "session_id": session_id,
+            "data": &data
+        }));
+        let _ = broadcaster.send(data);
+        return;
+    };
+
+    let mut is_result = false;
+    if !is_stderr {
+        parsed.received_at = Some(at);
+        // Detect processing state changes
+        match parsed.msg_type.as_str() {
+            "assistant" => {
+                TURN_STATE.lock().entry(session_id.to_string()).or_default().busy = true;
+                broadcast_processing_status(session_id, true);
+                record_cache_state_from_line(session_id, &line);
+            }
+            "result" => {
+                is_result = true;
+                {
+                    let mut turns = TURN_STATE.lock();
+                    let t = turns.entry(session_id.to_string()).or_default();
+                    t.results += 1;
+                    t.busy = false;
+                }
+                broadcast_processing_status(session_id, false);
+            }
+            _ => {}
+        }
+    }
+
+    // Track message in backend-side buffer
+    if let Ok(msg_value) = serde_json::to_value(&parsed) {
+        append_session_message_from(session_id, msg_value, source);
+    }
+    // Save to DB on result messages (conversation turn complete)
+    if is_result {
+        save_session_messages_to_db(session_id);
+        maybe_generate_session_title(app.clone(), session_id);
+        if let Some(text) = serde_json::from_str::<serde_json::Value>(&line)
+            .ok()
+            .and_then(|v| v.get("result").and_then(|r| r.as_str()).map(|r| r.to_string()))
+        {
+            pr_review::on_turn_result(session_id, &text);
+        }
+    }
+
+    // Emit pre-parsed message to Tauri frontend
+    let _ = app.emit("json-process-message", serde_json::json!({
+        "session_id": session_id,
+        "message": parsed
+    }));
+
+    // Broadcast to mobile WebSocket subscribers (pre-parsed)
+    let msg = serde_json::json!({
+        "type": "chat_message",
+        "sessionId": session_id,
+        "message": parsed
+    }).to_string();
+    broadcast_to_session_subscribers(session_id, &msg);
+
+    // Broadcast to legacy WebSocket clients (raw string for backward compat)
+    let _ = broadcaster.send(line + "\n");
+}
+
+/// A session's process has ended: say so, save what it said, and clear up.
+#[cfg(not(target_os = "ios"))]
+fn finish_json_process(app: &AppHandle, session_id: &str, child_id: u32, ended: Result<Option<i32>, String>) {
+    let _ = match ended {
+        Ok(code) => app.emit("json-process-exit", serde_json::json!({
+            "session_id": session_id,
+            "exit_code": code
+        })),
+        Err(e) => app.emit("json-process-error", serde_json::json!({
+            "session_id": session_id,
+            "error": format!("Process error: {}", e)
+        })),
+    };
+
+    // Save any remaining messages to DB before cleanup
+    save_session_messages_to_db(session_id);
+
+    // Only tear down if *this* child is still the registered process.
+    //
+    // The maps are keyed by session id alone, so a restart (model
+    // switch, /reset) that spawns a replacement before this thread
+    // notices the old exit would otherwise have the dying process
+    // delete the live one's entries. The UI would still show the
+    // session as running while every send failed with "Process not
+    // found". Draining stdout/stderr and save_session_messages_to_db()
+    // above make that window wide enough to hit in practice on a long
+    // session - exactly when a model switch is most likely.
+    if !owns_session_slot(session_id, child_id) {
+        return;
+    }
+
+    // Clean up
+    JSON_PROCESSES.lock().remove(session_id);
+    JSON_BROADCASTERS.lock().remove(session_id);
+    // Clear in-memory message buffer (already saved to DB)
+    {
+        let mut saved = SESSION_MESSAGES_SAVED.lock();
+        saved.remove(session_id);
+        let mut messages = SESSION_MESSAGES.lock();
+        messages.remove(session_id);
+    }
+    SESSION_MESSAGES_LOADED.lock().remove(session_id);
+    // The CLI's queue died with it: never delivered, never persisted
+    PENDING_DELIVERY.lock().remove(session_id);
+    // Clear the PID from database
+    save_session_pid(session_id, None);
+    // Notify WebSocket clients that session stopped
+    broadcast_session_status(session_id, false);
+}
+
 /// Write data to a JSON process stdin
 #[cfg(not(target_os = "ios"))]
 #[tauri::command]
@@ -3524,10 +3560,16 @@ fn write_to_process(session_id: String, data: String) -> Result<(), String> {
     if let Some(process) = processes.get(&session_id) {
         process.stdin.try_send(data.clone())
             .map_err(|e| format!("Failed to send to stdin: {}", e))?;
+        if process.kept {
+            kept::track_queued(&session_id, &data);
+        }
         // A user message starts (or queues into) a turn; mark it busy now so
         // an interrupt before the first assistant line still gets its fallback
         if data.contains("\"type\":\"user\"") {
             TURN_STATE.lock().entry(session_id.clone()).or_default().busy = true;
+        }
+        if process.kept {
+            kept::update_note(&session_id);
         }
 
         // Broadcast user message to WebSocket clients (mobile app)
@@ -3693,6 +3735,9 @@ fn save_terminal_buffer(session_id: String, buffer_content: String) -> Result<()
             let mut saved = SESSION_MESSAGES_SAVED.lock();
             save_terminal_buffer_to_db(&session_id, &buffer_content)?;
             saved.insert(session_id.clone(), db_messages.len());
+            let handled = kept::handled(&session_id);
+            kept::save_progress(&DB_CONNECTION.lock(), &handled)?;
+            kept::saved(&handled);
             SESSION_MESSAGES.lock().insert(session_id.clone(), db_messages);
             SESSION_MESSAGES_LOADED.lock().insert(session_id);
             return Ok(());
@@ -3709,7 +3754,14 @@ fn save_terminal_buffer(session_id: String, buffer_content: String) -> Result<()
 #[tauri::command]
 fn append_chat_message(session_id: String, message: serde_json::Value) -> Result<(), String> {
     #[cfg(not(target_os = "ios"))]
-    append_session_message(&session_id, message);
+    {
+        // What was typed exists nowhere else yet, so don't leave it to the 30s flush
+        let typed = message.get("type").and_then(|t| t.as_str()) == Some("user");
+        append_session_message(&session_id, message);
+        if typed {
+            std::thread::spawn(move || persist_session_messages(&session_id));
+        }
+    }
     #[cfg(target_os = "ios")]
     let _ = (session_id, message);
     Ok(())
@@ -4493,6 +4545,7 @@ fn create_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let quit_text = format!("Quit {}", APP_NAME);
 
     let settings = MenuItem::with_id(app, "settings", "Settings...", true, Some("CmdOrCtrl+,"))?;
+    let restart = MenuItem::with_id(app, "restart_app", format!("Restart {}", APP_NAME), true, None::<&str>)?;
 
     let app_menu = Submenu::with_items(
         app,
@@ -4509,6 +4562,7 @@ fn create_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             &PredefinedMenuItem::hide_others(app, Some("Hide Others"))?,
             &PredefinedMenuItem::show_all(app, Some("Show All"))?,
             &PredefinedMenuItem::separator(app)?,
+            &restart,
             &PredefinedMenuItem::quit(app, Some(&quit_text))?,
         ],
     )?;
@@ -6872,6 +6926,8 @@ fn setup_app(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             "toggle_sidebar" => {
                 let _ = emit_menu(app, "toggle_sidebar");
             }
+            // Sessions keep running, unlike Quit
+            "restart_app" => kept::restart_app(app.clone()),
             "pr_reviews" => {
                 if let Err(e) = pr_review::open_pr_window(app.clone()) {
                     eprintln!("[pr] {}", e);
@@ -6924,6 +6980,10 @@ fn setup_app(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let mut handle = APP_HANDLE.lock();
         *handle = Some(app.handle().clone());
     }
+
+    // Pick up sessions that kept running while the app was away. Before
+    // anything can start a session or show one.
+    kept::adopt(app.handle());
 
     // Start web server for remote access
     start_web_server();
@@ -7020,6 +7080,8 @@ pub fn run() {
             delete_scheduled_job,
             interrupt_json_process,
             list_running_sessions,
+            kept::json_session_state,
+            kept::restart_app,
             send_control_request,
             kill_json_process,
             load_sessions,
@@ -7111,12 +7173,20 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
+            if let tauri::RunEvent::ExitRequested { code, .. } = &event {
                 EXITING.store(true, std::sync::atomic::Ordering::Relaxed);
+                if *code == Some(tauri::RESTART_EXIT_CODE) {
+                    kept::set_restarting();
+                }
             }
             if let tauri::RunEvent::Exit = event {
-                // Kill all JSON processes on app exit
-                let processes = JSON_PROCESSES.lock();
+                kept::on_exit();
+                // Kill the JSON processes that are ours; the keeper sees to its own
+                let mut processes = JSON_PROCESSES.lock();
+                processes.retain(|_, p| !p.kept);
+                if processes.is_empty() {
+                    return;
+                }
                 for (session_id, process) in processes.iter() {
                     println!("Cleaning up process for session {}", session_id);
                     unsafe {
@@ -7273,7 +7343,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel::<String>(1);
         JSON_PROCESSES
             .lock()
-            .insert(session_id.to_string(), JsonProcess { stdin: tx, child_id });
+            .insert(session_id.to_string(), JsonProcess { stdin: tx, child_id, kept: false });
     }
 
     /// The teardown guard behind "Send failed: Process not found". A restart

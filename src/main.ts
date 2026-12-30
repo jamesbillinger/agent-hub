@@ -39,7 +39,6 @@ function nextFrame(fn: () => void): void {
 import { getVersion } from "@tauri-apps/api/app";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { check } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Terminal } from "@xterm/xterm";
 import { enterPrWindow } from "./pr-window";
@@ -618,6 +617,7 @@ interface AppSettings {
   show_active_sessions_group: boolean;
   ai_titles_enabled?: boolean;
   prompt_suggestions_enabled?: boolean;
+  keep_sessions_enabled?: boolean;
   idle_compact_enabled?: boolean;
   idle_compact_min_tokens?: number;
   grid_view?: boolean;
@@ -665,6 +665,7 @@ let appSettings: AppSettings = {
   show_active_sessions_group: true,
   ai_titles_enabled: true,
   prompt_suggestions_enabled: true,
+  keep_sessions_enabled: true,
   idle_compact_enabled: true,
   idle_compact_min_tokens: 150000,
   default_model: "claude-opus-5-6",
@@ -1133,6 +1134,7 @@ let settingsReadAloudCheckbox: HTMLInputElement;
 let settingsActiveSessionsGroupCheckbox: HTMLInputElement;
 let settingsAiTitlesCheckbox: HTMLInputElement;
 let settingsPromptSuggestionsCheckbox: HTMLInputElement;
+let settingsKeepSessionsCheckbox: HTMLInputElement;
 let settingsRendererSelect: HTMLSelectElement;
 let settingsRemotePinInput: HTMLInputElement;
 let settingsWebhookSecretInput: HTMLInputElement;
@@ -1182,6 +1184,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   settingsActiveSessionsGroupCheckbox = document.getElementById("settings-active-sessions-group") as HTMLInputElement;
   settingsAiTitlesCheckbox = document.getElementById("settings-ai-titles") as HTMLInputElement;
   settingsPromptSuggestionsCheckbox = document.getElementById("settings-prompt-suggestions") as HTMLInputElement;
+  settingsKeepSessionsCheckbox = document.getElementById("settings-keep-sessions") as HTMLInputElement;
   settingsRendererSelect = document.getElementById("settings-renderer") as HTMLSelectElement;
   settingsRemotePinInput = document.getElementById("settings-remote-pin") as HTMLInputElement;
   settingsWebhookSecretInput = document.getElementById("settings-webhook-secret") as HTMLInputElement;
@@ -6396,7 +6399,45 @@ async function initializeChatView(session: Session): Promise<ChatSession> {
   // Show the model even before the CLI reports one (falls back to --model flag)
   updateModelIndicator(session.id);
 
+  if (session.isRunning && isJsonAgent(session.agentType)) await restoreLiveState(session.id, chatSession);
+
   return chatSession;
+}
+
+/**
+ * A session already running when this window opened it - it kept going through
+ * an app restart, or this is a pop-out. Its history doesn't say whether a turn
+ * is in progress, or what is still waiting in the CLI's queue.
+ */
+async function restoreLiveState(sessionId: string, chatSession: ChatSession): Promise<void> {
+  try {
+    // The main window takes the queue over, saving each message once the CLI
+    // reads it; a pop-out only shows it
+    const state = await invoke<{ busy: boolean; queued: ClaudeJsonMessage[] }>(
+      "json_session_state", { sessionId, takeQueued: !isPopout });
+    if (state.busy && !chatSession.isProcessing) {
+      chatSession.isProcessing = true;
+      chatSession.startTime = Date.now();
+      updateSessionActivityIndicator(sessionId, true);
+      const thinkingEl = chatSession.containerEl.querySelector(".chat-thinking") as HTMLElement;
+      if (thinkingEl) thinkingEl.style.display = "flex";
+      chatSession.statusEl.textContent = "Working...";
+      chatSession.statusEl.className = "chat-status";
+    } else if (!state.busy && !chatSession.isProcessing) {
+      chatSession.statusEl.textContent = "Connected";
+      chatSession.statusEl.className = "chat-status connected";
+    }
+    for (const message of state.queued) {
+      if (!message.uuid || chatSession.queued?.has(message.uuid)) continue;
+      addChatMessage(sessionId, message, false);
+      chatSession.queued ??= new Map();
+      chatSession.queued.set(message.uuid, { uuid: message.uuid, text: message.result ?? "", message, remote: isPopout });
+      markUserMessageQueued(chatSession, message.uuid);
+    }
+    if (state.queued.length) renderQueue(sessionId);
+  } catch (err) {
+    console.error("Failed to restore live state:", err);
+  }
 }
 
 /**
@@ -10494,6 +10535,7 @@ async function showSettingsModal(): Promise<void> {
   void loadPrWatchSettings();
   void loadPairedDevices();
   settingsPromptSuggestionsCheckbox.checked = appSettings.prompt_suggestions_enabled ?? true;
+  settingsKeepSessionsCheckbox.checked = appSettings.keep_sessions_enabled ?? true;
   (document.getElementById("settings-idle-compact") as HTMLInputElement).checked = appSettings.idle_compact_enabled ?? true;
   (document.getElementById("settings-idle-compact-min") as HTMLInputElement).value =
     String(Math.round((appSettings.idle_compact_min_tokens ?? IDLE_COMPACT_DEFAULT_MIN_TOKENS) / 1000));
@@ -10745,6 +10787,7 @@ async function saveSettings(): Promise<void> {
     show_active_sessions_group: settingsActiveSessionsGroupCheckbox.checked,
     ai_titles_enabled: settingsAiTitlesCheckbox.checked,
     prompt_suggestions_enabled: settingsPromptSuggestionsCheckbox.checked,
+    keep_sessions_enabled: settingsKeepSessionsCheckbox.checked,
     idle_compact_enabled: (document.getElementById("settings-idle-compact") as HTMLInputElement).checked,
     idle_compact_min_tokens: (() => {
       const k = parseInt((document.getElementById("settings-idle-compact-min") as HTMLInputElement).value, 10);
@@ -10911,8 +10954,9 @@ async function checkForUpdates(): Promise<void> {
           // Small delay to ensure status is visible
           await new Promise(resolve => setTimeout(resolve, 500));
 
-          // Relaunch the app
-          await relaunch();
+          // Relaunch the app. Not the plugin's relaunch(): this one leaves
+          // the sessions running
+          await invoke("restart_app");
         } catch (err) {
           console.error("Update install failed:", err);
           const errMsg = err instanceof Error ? err.message : String(err);

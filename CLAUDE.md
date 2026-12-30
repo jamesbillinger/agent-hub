@@ -154,6 +154,30 @@ pop-out, hides the sidebar and shows just that session.
   Rust; the main window's save never overwrites it) and reopened on launch.
   Closing a pop-out forgets it; quitting keeps it.
 
+## The Keeper (sessions outlive the app)
+
+Chat sessions are started by a small background process, the keeper: this same
+binary run as `agent-hub --keeper <data dir>` (`src-tauri/src/keeper.rs`; the
+app's side is `kept.rs`). It holds their pipes, so an update, a restart or a
+crash of the app doesn't stop them. On launch `kept::adopt` picks them up,
+before the web server or the window can start anything.
+
+- Quit stops the sessions; Restart (app menu, or after an update) leaves them.
+  Restart only through `restart_app`: the process plugin's `relaunch()` skips it.
+- A running keeper is not replaced by an update, so a new app may talk to an
+  older keeper. Only add to the protocol, and keep session logic out of it.
+- Every output line is numbered and held until acknowledged. The last line
+  handled is saved in `kept_runs` in the same transaction as the messages it
+  produced; that is what keeps a restart from losing or repeating any. A
+  message made from output must go through `append_session_message_from`.
+- What isn't in the output (turn in progress, queued messages) is kept in the
+  run's note. The window gets it back through `json_session_state`.
+- Off via "Keep sessions running while the app restarts" in Settings; sessions
+  then run directly under the app, as they also do if no keeper can be started.
+  Terminal (PTY) sessions always run under the app.
+- In dev, Ctrl-C or a rebuild leaves the keeper and its sessions running, on the
+  old code. To test a change to `keeper.rs`, quit the dev app from its menu first.
+
 ## Later Bar (minimized sessions)
 
 A session can be set aside with the card or footer `–` button, ⌘⇧M, or its
