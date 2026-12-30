@@ -98,7 +98,7 @@ Still to check: the notarized release itself.
 
 - Move the Rust code into a library with no Tauri dependency. The roughly 45
   places that send events to the window go through one `publish` function.
-  Done on branch `backend-split`: `events.rs`. What still uses the app handle is
+  Done, released in v0.1.165: `events.rs`. What still uses the app handle is
   windows, menus and opening files.
 - Move the logic the main window owns into the backend.
 - Replace whole-record session saves with specific changes (rename, move,
